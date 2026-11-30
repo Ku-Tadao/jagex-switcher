@@ -182,13 +182,9 @@ impl Share {
         Ok(Self { shared, code, port, tunnel_url: String::new() })
     }
 
+    #[cfg(test)]
     pub fn is_closed(&self) -> bool {
         self.shared.closed.load(Ordering::SeqCst)
-    }
-
-    /// Stops sharing without notifying (the user pressed Stop).
-    pub fn stop(&self) {
-        self.shared.close(None);
     }
 }
 

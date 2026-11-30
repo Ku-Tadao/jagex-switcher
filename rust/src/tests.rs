@@ -377,3 +377,13 @@ fn tunnel_end_to_end() {
     }
     panic!("never received: {last}");
 }
+
+#[test]
+fn paste_pair_info() {
+    use crate::ui::parse_pair;
+    let (url, code) = parse_pair("Pair URL: https://a-b.trycloudflare.com\r\nPair code: 12345678");
+    assert_eq!((url.as_deref(), code.as_deref()), (Some("https://a-b.trycloudflare.com"), Some("12345678")));
+    // Digits inside the URL or longer runs are not the code.
+    assert_eq!(parse_pair("https://x12345678.trycloudflare.com 123456789"), (Some("https://x12345678.trycloudflare.com".into()), None));
+    assert_eq!(parse_pair("nothing here"), (None, None));
+}

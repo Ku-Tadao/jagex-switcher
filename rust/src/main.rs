@@ -1,6 +1,6 @@
-#![allow(dead_code)] // ponytail: lifted once the phase 3 UI calls everything
 mod pair;
 mod runelite;
+mod ui;
 mod vault;
 
 #[cfg(test)]
@@ -17,8 +17,7 @@ fn main() {
         }
         return;
     }
-    // ponytail: UI lands in phase 3; until then this binary only runs the self-check.
-    eprintln!("Jagex Switcher (Rust) - UI not built yet. Run with --self-check.");
+    ui::run();
 }
 
 /// Same checks as the C# `--self-check`.
