@@ -118,7 +118,7 @@ Add, capture progress, manage, transfer (send / receive segmented), settings, co
 
 ### 7. Cutover
 
-When phases 1–6 pass and the interop tests are green: ship the Rust exe as the release, update README, `docs/ACCOUNT_SWITCHER.md` and `publish-app.cmd`, then delete `app/` and `JagexSwitcher.sln`.
+Done 2026-11-30. Vault and pair-transfer interop with the C# app re-run green both ways before removal. The Rust exe is the release, README, `docs/ACCOUNT_SWITCHER.md` and `publish-app.cmd` point at `rust/`, and `app/` and `JagexSwitcher.sln` are deleted.
 
 ---
 

@@ -158,7 +158,7 @@ fn subtle(id: &'static str) -> Stateful<Div> {
         .active(|d| d.opacity(0.7))
 }
 
-// GPUI gradients take two stops; stacked bands match the five-stop Avalonia overlay.
+// GPUI gradients take two stops; stacked bands make the five-stop overlay.
 fn band(top: f32, height: f32, from: u8, to: u8) -> Div {
     div()
         .absolute()
@@ -633,7 +633,7 @@ impl Launcher {
     }
 
     fn stage(&self, window: &Window, current: Option<&ProfileInfo>, cx: &mut Context<Self>) -> Div {
-        // UniformToFill anchored top-right, like the Avalonia ImageBrush.
+        // Cover the stage, anchored top-right.
         let viewport = window.viewport_size();
         let (w, h) = ((viewport.width - px(SIDEBAR)).max(px(1.)), viewport.height);
         let scale = (w / px(LANDSCAPE_SIZE.0)).max(h / px(LANDSCAPE_SIZE.1));
