@@ -3,6 +3,7 @@
 use crate::{pair, runelite};
 use crate::vault::{self, CredentialStatus, Paths, ProfileInfo};
 use chrono::{DateTime, Local};
+use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarMode};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,9 +34,9 @@ const DANGER_FILL: usize = 13;
 /// Text on SELECTION: ink normally, highlight text in high contrast.
 const SELECTED_INK: usize = 14;
 type Palette = [u32; 15];
-// Both palettes from App.axaml.
-const DARK: Palette = [0x0B0D10, 0x12151A, 0x1B2027, 0x232A33, 0x262D36, 0xF3F0E9, 0x9BA6B0, 0xE8BE74, 0x2B261A, 0x6B5A36, 0xF29A93, 0x86D6A0, 0x241A0A, 0x3A1F20, 0xF3F0E9];
-const LIGHT: Palette = [0xEEF0F3, 0xFFFFFF, 0xF1F3F5, 0xE6E9ED, 0xDCE1E6, 0x171D22, 0x56636E, 0x855B20, 0xF7EEDC, 0xD9BC85, 0xA5302C, 0x2F7A45, 0x241A0A, 0xFBEAE8, 0x171D22];
+// Neutral grounds; selection is a grey step, gold is kept for action and keyboard focus.
+const DARK: Palette = [0x0C0C0D, 0x141415, 0x1E1E20, 0x27272A, 0x2C2C2F, 0xF3F0E9, 0xA6A6A6, 0xE8BE74, 0x27272A, 0x3F3F43, 0xF29A93, 0x86D6A0, 0x241A0A, 0x3A1F20, 0xF3F0E9];
+const LIGHT: Palette = [0xEEF0F3, 0xFFFFFF, 0xF1F3F5, 0xE6E9ED, 0xDCE1E6, 0x171D22, 0x56636E, 0x855B20, 0xE6E9ED, 0xC9CED4, 0xA5302C, 0x2F7A45, 0x241A0A, 0xFBEAE8, 0x171D22];
 // Windows system colour index per slot, as MainWindow.ApplyHighContrast maps them.
 const HIGH_CONTRAST: [i32; 15] = [5, 5, 15, 15, 8, 8, 8, 13, 13, 13, 8, 8, 14, 5, 14];
 
@@ -78,7 +79,7 @@ fn palette_for(theme: usize, system_dark: bool) -> (Palette, bool) {
     }
     (if theme == 1 || theme == 0 && system_dark { DARK } else { LIGHT }, false)
 }
-const AVATARS: [(u32, u32); 6] = [(0xC9973F, 0x8A5E1E), (0x2F9E8F, 0x1B6B73), (0xC2554D, 0x8A2F3B), (0x7C6BD6, 0x4B3E9E), (0x6E9A4A, 0x3F6B36), (0x5B86C4, 0x34578F)];
+const AVATARS: [u32; 6] = [0x8A5E1E, 0x1B6B73, 0x8A2F3B, 0x4B3E9E, 0x3F6B36, 0x34578F];
 
 const TEXT_FONT: &str = "Segoe UI Variable Text";
 const DISPLAY_FONT: &str = "Segoe UI Variable Display";
@@ -97,15 +98,16 @@ fn icon(glyph: char, size: f32) -> Div {
 }
 
 fn kbd(text: impl Into<SharedString>) -> Div {
-    div().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(c(RAISED)).border_1().border_color(c(LINE)).text_size(px(10.)).text_color(c(QUIET)).child(text.into())
+    div().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(c(RAISED)).border_1().border_color(c(LINE)).text_size(px(11.)).text_color(c(QUIET)).child(text.into())
 }
 
-fn pill() -> Div {
-    div().flex().items_center().gap_2().px(px(12.)).py(px(6.)).rounded_full().bg(argb(0x66101317)).border_1().border_color(argb(0x33FFFFFF))
+/// A status: a dot and a plain word, never a chip.
+fn status() -> Div {
+    div().flex().items_center().gap_2()
 }
 
 fn eyebrow(text: &'static str) -> Div {
-    div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xC9D0D6)).child(text)
+    div().text_size(px(12.)).text_color(rgb(0xB4B4B4)).child(text)
 }
 
 fn dot(size: f32, color: Rgba) -> Div {
@@ -130,14 +132,8 @@ fn primary(id: &'static str, height: f32) -> Stateful<Div> {
             if high_contrast() {
                 return d.bg(c(GOLD)).hover(|d| d.opacity(0.9)).active(|d| d.opacity(0.7));
             }
-            let gold = |top, bottom| linear_gradient(180., linear_color_stop(rgb(top), 0.), linear_color_stop(rgb(bottom), 1.));
-            let glow = |alpha: u32, blur| vec![BoxShadow { color: argb(alpha << 24 | 0xE8BE74), offset: point(px(0.), px(10.)), blur_radius: px(blur), spread_radius: px(0.), inset: false }];
-            // Only the big stage buttons glow; on a dialog panel the glow reads as a smudge.
-            let glow = move |alpha, blur| if height > 50. { glow(alpha, blur) } else { vec![] };
-            d.bg(gold(0xF4D595, 0xDDA650))
-                .shadow(glow(0x59, 32.))
-                .hover(move |d| d.bg(gold(0xF9E0AC, 0xE6B462)).shadow(glow(0x80, 40.)))
-                .active(move |d| d.bg(gold(0xE3BE78, 0xC8923F)).shadow(glow(0x40, 20.)))
+            // Flat fills: no gradient, no glow.
+            d.bg(rgb(0xE8BE74)).hover(|d| d.bg(rgb(0xF0CD8E))).active(|d| d.bg(rgb(0xD9AC5F)))
         })
         .border_2()
         .border_color(transparent_black())
@@ -155,13 +151,13 @@ fn glass(id: &'static str, height: f32) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap(px(10.))
-        .bg(argb(0x59101317))
+        .bg(rgb(0x141415))
         .border_1()
-        .border_color(argb(0x40FFFFFF))
+        .border_color(rgb(0x45454A))
         .text_color(white())
         .cursor_pointer()
-        .hover(|d| d.bg(argb(0x8C101317)).border_color(argb(0x73FFFFFF)))
-        .active(|d| d.bg(argb(0xB3101317)))
+        .hover(|d| d.bg(rgb(0x1E1E20)).border_color(rgb(0x5C5C62)))
+        .active(|d| d.bg(rgb(0x27272A)))
         .map(focusable)
 }
 
@@ -220,7 +216,7 @@ fn ago(time: DateTime<Local>) -> String {
 }
 
 /// Stable per name, same hash as the C# app so avatars keep their colour.
-fn avatar(name: &str) -> (u32, u32) {
+fn avatar(name: &str) -> u32 {
     let hash = name.encode_utf16().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(char::from_u32(c as u32).map_or(c as i32, |c| c.to_ascii_uppercase() as i32)));
     AVATARS[((hash & i32::MAX) as usize) % AVATARS.len()]
 }
@@ -383,6 +379,7 @@ impl Launcher {
             receive_name,
             _subscriptions: subscriptions,
         };
+        PALETTE.set(([0; 15], false)); // no palette yet, so the first apply always runs
         this.apply_theme(window, cx);
         this.focus.focus(window, cx);
         this.reload(None, cx);
@@ -525,7 +522,7 @@ impl Launcher {
                     .items_center()
                     .gap(px(9.))
                     .pl(px(6.))
-                    .child(div().size(px(18.)).rounded(px(5.)).bg(linear_gradient(135., linear_color_stop(rgb(0xF4D595), 0.), linear_color_stop(rgb(0xDDA650), 1.))))
+                    .child(div().size(px(18.)).rounded(px(5.)).bg(rgb(0xE8BE74)))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(QUIET)).child("Jagex Switcher")),
             )
             .child(
@@ -542,9 +539,9 @@ impl Launcher {
                             .justify_between()
                             .px(px(6.))
                             .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("Profiles"))
-                            .child(kbd(self.profiles.len().to_string()).px(px(8.)).py(px(3.)).text_size(px(11.))),
+                            .child(div().text_size(px(13.)).text_color(c(QUIET)).child(self.profiles.len().to_string())),
                     )
-                    .child(Input::new(&self.search).prefix(icon('\u{E721}', 13.).text_color(c(QUIET))).suffix(kbd("Ctrl F"))),
+                    .child(Input::new(&self.search).prefix(icon('\u{E721}', 13.).text_color(c(QUIET))).suffix(div().text_size(px(11.)).text_color(c(QUIET)).child("Ctrl F"))),
             )
             .child(
                 div()
@@ -564,7 +561,7 @@ impl Launcher {
                         // High contrast puts every line of the selected row in highlight text.
                         let tone = move |slot| c(if selected && high_contrast() { SELECTED_INK } else { slot });
                         let ready = p.status == CredentialStatus::Ready;
-                        let (from, to) = avatar(&p.name);
+                        let tile = avatar(&p.name);
                         let (name, menu_name) = (p.name.clone(), p.name.clone());
                         let subtitle = if !ready { p.status.label().to_string() } else if p.display_name.trim().is_empty() { "Ready to play".into() } else { p.display_name.clone() };
                         div()
@@ -604,7 +601,7 @@ impl Launcher {
                                     .flex_none()
                                     .size(px(40.))
                                     .rounded(px(11.))
-                                    .bg(linear_gradient(135., linear_color_stop(rgb(from), 0.), linear_color_stop(rgb(to), 1.)))
+                                    .bg(rgb(tile))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -683,12 +680,12 @@ impl Launcher {
                 .flex_col()
                 .items_start()
                 .child(
-                    pill()
+                    status()
                         .child(dot(8., rgb(if ready { 0x86D6A0 } else { 0xFF8F86 })))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if ready { "Ready to launch" } else { p.status.label() })),
                 )
-                .child(div().w_full().mt(px(14.)).font_family(DISPLAY_FONT).text_size(px(46.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).truncate().child(character(p).to_string()))
-                .child(div().flex().gap(px(32.)).mt(px(14.)).ml(px(2.)).child(detail("PROFILE", p.name.clone())).child(detail("LAST PLAYED", played)).child(detail("SAVED", saved)))
+                .child(div().w_full().mt(px(14.)).font_family(DISPLAY_FONT).text_size(px(32.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).truncate().child(character(p).to_string()))
+                .child(div().flex().gap(px(32.)).mt(px(14.)).ml(px(2.)).child(detail("Profile", p.name.clone())).child(detail("Last played", played)).child(detail("Saved", saved)))
                 .child(
                     div()
                         .flex()
@@ -700,7 +697,7 @@ impl Launcher {
                                 .text_size(px(16.))
                                 .child(icon('\u{E768}', 16.))
                                 .child("Play in RuneLite")
-                                .child(div().ml(px(6.)).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(argb(0x2E241A0A)).text_size(px(10.)).child("Enter"))
+                                .child(div().ml(px(6.)).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(argb(0x2E241A0A)).text_size(px(11.)).child("Enter"))
                                 .on_click(cx.listener(|this, _, window, cx| this.play(window, cx)))
                         } else {
                             // A profile that cannot launch offers the fix as its main action.
@@ -725,8 +722,8 @@ impl Launcher {
                 .max_w(px(520.))
                 .flex()
                 .flex_col()
-                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("WELCOME"))
-                .child(div().mt(px(12.)).font_family(DISPLAY_FONT).text_size(px(42.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("Make yourself at home."))
+                .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("WELCOME"))
+                .child(div().mt(px(12.)).font_family(DISPLAY_FONT).text_size(px(32.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("Make yourself at home."))
                 .child(
                     div()
                         .mt(px(14.))
@@ -765,12 +762,12 @@ impl Launcher {
             .child(div().absolute().top_0().bottom_0().left_0().w(relative(0.6)).bg(linear_gradient(90., linear_color_stop(canvas(0x8C), 0.), linear_color_stop(canvas(0x00), 1.))))
             .when(self.capture_on, |d| {
                 d.child(
-                    pill()
+                    status()
                         .absolute()
                         .left(px(40.))
                         .top(px(56.))
                         .child(dot(8., rgb(0xE8BE74)))
-                        .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("CAPTURE ON")),
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("Capture on")),
                 )
             })
             .child(div().absolute().left(px(40.)).right(px(40.)).bottom(px(48.)).child(content))
@@ -1154,6 +1151,12 @@ impl Launcher {
         let brightness = |c: u32| (c >> 16 & 255) + (c >> 8 & 255) + (c & 255);
         let dark = brightness(p[INK]) > brightness(p[CANVAS]);
         Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+        // An always-visible thumb, so a dialog that scrolls says so.
+        Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+        Theme::update(cx, |t| {
+            let h = |slot: usize| Hsla::from(rgb(p[slot]));
+            (t.colors.scrollbar, t.colors.scrollbar_thumb, t.colors.scrollbar_thumb_hover) = (transparent_black(), h(SELECTION_LINE), h(QUIET));
+        });
         if contrast {
             // Inputs come from gpui-component's theme; point them at the system colours too.
             Theme::update(cx, |t| {
@@ -1550,7 +1553,8 @@ impl Launcher {
                         .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).child(error)),
                 )
             })
-            .child(div().id("dialog-body").flex_1().min_h_0().overflow_y_scroll().child(self.body(dialog, cx)));
+            // The gutter keeps the scrollbar clear of the content without narrowing it.
+            .child(div().flex_1().min_h_0().mr(px(-16.)).flex().flex_col().child(div().id("dialog-body").overflow_y_scrollbar().pr(px(16.)).child(self.body(dialog, cx))));
         div()
             .id("scrim")
             .absolute()
@@ -1695,8 +1699,9 @@ impl Render for Launcher {
             .when_some(self.toast.clone(), |d, text| {
                 d.child(
                     div().absolute().map(|d| if dialog_open { d.bottom(px(20.)) } else { d.top(px(14.)) }).left(px(SIDEBAR + 24.)).right(px(160.)).flex().justify_center().child(
-                        pill()
-                            .bg(argb(0xF2101317))
+                        div()
+                            .rounded(px(10.))
+                            .bg(rgb(0x1E1E20))
                             .px(px(16.))
                             .py(px(9.))
                             .max_w(px(560.))
