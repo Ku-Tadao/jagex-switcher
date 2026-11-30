@@ -271,7 +271,7 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(paths: Paths, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let field = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let search = field("Search profiles", window, cx);
         let profile_name = field("Blank uses the character name", window, cx);
@@ -319,7 +319,6 @@ impl Launcher {
             }
         })
         .detach();
-        let paths = Paths::from_env();
         let theme = vault::read_text(&paths.vault_root.join("ui-theme.txt")).ok().and_then(|t| THEMES.iter().position(|n| *n == t.trim())).unwrap_or(0);
         let mut this = Self {
             paths,
@@ -1661,6 +1660,53 @@ pub fn run() {
             window_min_size: Some(size(px(940.), px(650.))),
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Launcher::new(window, cx))).expect("failed to open window");
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Launcher::new(Paths::from_env(), window, cx))).expect("failed to open window");
     });
+}
+
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+    use crate::tests::{CREDS, Sandbox};
+
+    /// Keyboard flows against a sandbox vault in GPUI's headless test app.
+    #[::core::prelude::v1::test] // plain #[test] would resolve to gpui's test macro
+    fn keyboard_flows() {
+        let sb = Sandbox::new("ui-flow");
+        sb.login(CREDS);
+        vault::import(&sb.paths, "Main").unwrap();
+        sb.login(&CREDS.replace("Oak Ember", "Quiet Reed"));
+        vault::import(&sb.paths, "Skiller").unwrap();
+
+        let mut app = TestApp::new();
+        app.update(gpui_kit::init);
+        let paths = sb.paths.clone();
+        let mut w = app.open_window(move |window, cx| Launcher::new(paths, window, cx));
+        let names = |w: &TestAppWindow<Launcher>| w.read(|l, cx| l.matches(cx).iter().map(|p| p.name.clone()).collect::<Vec<_>>());
+        assert_eq!(names(&w), ["Main", "Skiller"]);
+
+        w.simulate_keystrokes("ctrl-n");
+        w.read(|l, _| assert!(matches!(l.dialog, Some(Dialog::Add))));
+        w.simulate_keystrokes("escape");
+        w.read(|l, _| assert!(l.dialog.is_none()));
+
+        w.simulate_keystrokes("ctrl-f");
+        w.simulate_input("sk");
+        assert_eq!(names(&w), ["Skiller"]);
+        w.simulate_keystrokes("escape");
+        assert_eq!(names(&w), ["Main", "Skiller"]);
+
+        w.update(|l, _, _| l.selected = Some("Main".into()));
+        w.simulate_keystrokes("f2");
+        w.read(|l, _| assert!(matches!(l.dialog, Some(Dialog::Manage))));
+        w.simulate_keystrokes("escape");
+
+        // Delete asks first, Enter confirms, and the profile leaves the vault.
+        w.update(|l, window, cx| l.focus.focus(window, cx));
+        w.simulate_keystrokes("delete");
+        w.read(|l, _| assert!(matches!(l.dialog, Some(Dialog::Confirm { .. }))));
+        w.simulate_keystrokes("enter");
+        assert_eq!(names(&w), ["Skiller"]);
+        assert_eq!(vault::get_profiles(&sb.paths).unwrap().len(), 1);
+    }
 }

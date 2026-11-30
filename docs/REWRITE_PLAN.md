@@ -111,10 +111,10 @@ Add, capture progress, manage, transfer (send / receive segmented), settings, co
 
 ### 6. Checks and release
 
-- `cargo test` replaces the service half of `JagexSwitcher.VisualCheck`; keep `--self-check` (DPAPI round trip, parsing, URL rules) for the published exe.
-- UI checks: GPUI's test context for flows (add, search, missing credentials, dialogs, shortcuts). Screenshots by hand per release if headless rendering is not available.
-- Release profile: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`, static CRT (`-C target-feature=+crt-static`).
-- CI: swap the .NET steps in `release.yml` for `cargo test` + `cargo build --release` on `windows-latest`; keep the self-check step and release naming.
+- `cargo test` replaces the service half of `JagexSwitcher.VisualCheck`; `--self-check` (DPAPI round trip, parsing, URL rules) stays for the published exe.
+- UI checks: `ui::flow_tests` drives the launcher in GPUI's headless `TestApp` against a sandbox vault (Ctrl+N, Ctrl+F search, Esc, F2, Delete + Enter). Rendering is not headless, so screenshots stay a by-hand step per release.
+- Release profile: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`; static CRT in `rust/.cargo/config.toml`; release builds use the Windows subsystem (no console).
+- CI: `release.yml` runs `cargo test`, `cargo build --release`, copies the exe to `publish/JagexSwitcher.exe`, runs the self-check and keeps the release naming. It only runs on `main`, so it takes effect at cutover.
 
 ### 7. Cutover
 

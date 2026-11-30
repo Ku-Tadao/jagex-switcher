@@ -3,23 +3,23 @@ use crate::vault::{self, CredentialStatus, Paths};
 use std::fs;
 use std::path::PathBuf;
 
-const CREDS: &str = "# RuneLite\nJX_DISPLAY_NAME=Oak Ember\nJX_SESSION_ID=s\nJX_CHARACTER_ID=c\nJX_ACCESS_TOKEN=tok=en\nJX_REFRESH_TOKEN=r\n";
+pub(crate) const CREDS: &str = "# RuneLite\nJX_DISPLAY_NAME=Oak Ember\nJX_SESSION_ID=s\nJX_CHARACTER_ID=c\nJX_ACCESS_TOKEN=tok=en\nJX_REFRESH_TOKEN=r\n";
 
 /// A throwaway sandbox standing in for %APPDATA%, %USERPROFILE% and %LOCALAPPDATA%.
-struct Sandbox {
+pub(crate) struct Sandbox {
     root: PathBuf,
-    paths: Paths,
+    pub(crate) paths: Paths,
 }
 
 impl Sandbox {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("jx-switcher-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         Self { paths: paths_in(&root), root }
     }
 
-    fn login(&self, text: &str) {
+    pub(crate) fn login(&self, text: &str) {
         fs::create_dir_all(self.paths.live_creds.parent().unwrap()).unwrap();
         fs::write(&self.paths.live_creds, text).unwrap();
     }
