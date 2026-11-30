@@ -6,9 +6,9 @@ A Windows account switcher for Old School RuneScape and RuneLite. Save a profile
 
 [Download the latest release](https://github.com/Ku-Tadao/jagex-switcher/releases/latest) · [Setup guide](docs/ACCOUNT_SWITCHER.md) · [Privacy](docs/PRIVACY.md)
 
-![Jagex Switcher showing sample character profiles and the Play in RuneLite button](docs/assets/launcher.png)
+![Jagex Switcher switching between sample characters, adding an account, sharing a pair code, and changing theme](docs/assets/launcher.webp)
 
-*Sample accounts shown. Built with C# and Avalonia, with dark, light, and Windows high-contrast support.*
+*Sample accounts shown. Built with Rust and GPUI, with dark, light, and Windows high-contrast support.*
 
 ## What it does
 
@@ -20,7 +20,7 @@ A Windows account switcher for Old School RuneScape and RuneLite. Save a profile
 
 ## Get started
 
-You need **Windows x64**, **Jagex Launcher**, and **RuneLite** installed for the same Windows user. The release is a self-contained executable, so no separate .NET installation is required. Downloads require repository access while this project is private.
+You need **Windows x64**, **Jagex Launcher**, and **RuneLite** installed for the same Windows user. The release is a single native executable with nothing else to install. Downloads require repository access while this project is private.
 
 1. Download `JagexSwitcher.exe` from [Releases](https://github.com/Ku-Tadao/jagex-switcher/releases/latest) and run it.
 2. Close any running RuneLite or official game client, then choose **Add Account**.
@@ -75,17 +75,18 @@ Right-click a profile for play, management, re-import, and removal actions.
 
 ## Build from source
 
-Use Windows and the .NET 8 SDK. Open `JagexSwitcher.sln` in Visual Studio, or run:
+Use Windows with Rust (stable, MSVC toolchain) and the Visual Studio C++ build tools. The app lives in `rust/`:
 
 ```powershell
-dotnet build JagexSwitcher.sln -c Release
-dotnet run --project app/JagexSwitcher.VisualCheck -c Release -- .local/avalonia-check
+cd rust
+cargo test
+cd ..
 .\publish-app.cmd
 ```
 
-The packaged app is written to `dist/avalonia/JagexSwitcher.exe`. Publishing runs the executable's service self-check and preserves previous local builds. The UI checks use isolated sample profiles and render screenshots without touching your real vault.
+The packaged app is written to `dist/JagexSwitcher.exe`, and publishing runs the executable's self-check. Tests use throwaway sandbox folders and synthetic credentials, including a headless run of the launcher's keyboard flows, so they never touch your real vault.
 
-Pushes to `main` run the [release workflow](.github/workflows/release.yml), check the app, and attach a self-contained executable to a new GitHub Release.
+Pushes to `main` run the [release workflow](.github/workflows/release.yml), test the app, and attach the executable to a new GitHub Release.
 
 - [Account setup and implementation details](docs/ACCOUNT_SWITCHER.md)
 

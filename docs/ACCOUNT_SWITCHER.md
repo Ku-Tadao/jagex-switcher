@@ -2,7 +2,7 @@
 
 Switch between Jagex account characters on one Windows user by launching RuneLite with saved Jagex session values.
 
-**Last updated:** 2026-09-23
+**Last updated:** 2026-11-30
 
 ---
 
@@ -111,7 +111,7 @@ Vault lives outside this git repo. Credential files are DPAPI-encrypted for the 
 
 ## App
 
-Open `JagexSwitcher.sln` in Visual Studio.
+Source is in `rust/` (Rust + GPUI). Run `cargo test` there.
 
 Latest release:
 
@@ -127,7 +127,7 @@ Local build:
 
 Releases are built by GitHub Actions on every push to `main`.
 
-The app publish is self-contained, so the target PC does not need a separate .NET Desktop Runtime install.
+The exe links the C runtime statically, so the target PC needs no runtime install.
 
 Launch: `%LOCALAPPDATA%\RuneLite\RuneLite.exe` with vault creds passed as process environment variables. Normal play does not overwrite `.runelite\credentials.properties`.
 
@@ -159,7 +159,7 @@ Launch: `%LOCALAPPDATA%\RuneLite\RuneLite.exe` with vault creds passed as proces
 
 ## Status
 
-C# app: profile list, guided Add Account, Add Current, Play, Rename, Remove, Refresh, DPAPI vault storage, pair transfer, and advanced capture controls.
+Rust app: profile list, guided Add Account, Add Current, Play, Rename, Remove, Refresh, DPAPI vault storage, pair transfer, and advanced capture controls.
 
 ---
 

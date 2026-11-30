@@ -8,9 +8,7 @@ scripts/.env
 *.credentials.properties
 credentials/
 
-# .NET build outputs
-app/**/bin/
-app/**/obj/
+# Build outputs
 dist/
 publish/
 
