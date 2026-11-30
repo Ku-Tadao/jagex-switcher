@@ -107,6 +107,7 @@ Add, capture progress, manage, transfer (send / receive segmented), settings, co
 - Single instance (`Local\JagexSwitcher.SingleInstance` + message box). Block closing while an operation runs.
 - Theme: System / Dark / Light saved to `ui-theme.txt`. High contrast: system colours, artwork hidden, live switch.
 - **Accessibility check:** Avalonia exposes names to screen readers today. Verify how much GPUI supports on Windows; if it is far behind, decide whether that blocks cutover.
+  - Result: gpui-pre 0.3.15 ships AccessKit with a Windows UIA adapter. Elements with an id and a role are exposed. Buttons, the profile list, inputs, theme radios, the capture checkbox, dialogs and the context menu now carry roles and names, verified with a UI Automation tree dump. Not a cutover blocker. Still missing: the custom title bar buttons, and live announcements for the toast.
 
 ### 6. Checks and release
 
@@ -124,6 +125,6 @@ When phases 1–6 pass and the interop tests are green: ship the Rust exe as the
 ## Risks
 
 - **GPUI churn:** pin `gpui-kit` exactly and commit `Cargo.lock`; upgrade on purpose, not by accident.
-- **Accessibility** may regress compared with Avalonia (phase 5).
+- **Accessibility** was a risk; phase 5 found AccessKit support and named the controls (see phase 5).
 - **Backdrop blur** and **custom title bar** behaviour on Windows (phase 0 gate).
 - **Icons:** the C# app uses Segoe Fluent Icons glyphs; use those through the system font or the gpui-kit icon set.

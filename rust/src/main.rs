@@ -17,7 +17,24 @@ fn main() {
         }
         return;
     }
+    if !single_instance() {
+        return;
+    }
     ui::run();
+}
+
+/// Holds `Local\JagexSwitcher.SingleInstance` for the process lifetime, like the C# app.
+fn single_instance() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
+    use windows::core::w;
+    let created = unsafe { CreateMutexW(None, true, w!(r"Local\JagexSwitcher.SingleInstance")) };
+    if created.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return true; // the handle leaks on purpose; Windows releases it at exit
+    }
+    unsafe { MessageBoxW(None, w!("Jagex Switcher is already running."), w!("Jagex Switcher"), MB_ICONINFORMATION) };
+    false
 }
 
 /// Same checks as the C# `--self-check`.

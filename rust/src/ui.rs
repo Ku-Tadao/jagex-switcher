@@ -3,7 +3,7 @@
 use crate::{pair, runelite};
 use crate::vault::{self, CredentialStatus, Paths, ProfileInfo};
 use chrono::{DateTime, Local};
-use gpui_kit::component::TitleBar;
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,21 +15,58 @@ static LANDSCAPE: &[u8] = include_bytes!("../assets/landscape.png");
 const LANDSCAPE_SIZE: (f32, f32) = (1536., 1024.);
 const SIDEBAR: f32 = 312.;
 
-// Dark palette from App.axaml. ponytail: light and high contrast land in phase 5.
-const CANVAS: u32 = 0x0B0D10;
-const PANEL: u32 = 0x12151A;
-const RAISED: u32 = 0x1B2027;
-const HOVER: u32 = 0x232A33;
-const LINE: u32 = 0x262D36;
-const INK: u32 = 0xF3F0E9;
-const QUIET: u32 = 0x9BA6B0;
-const GOLD: u32 = 0xE8BE74;
-const SELECTION: u32 = 0x2B261A;
-const SELECTION_LINE: u32 = 0x6B5A36;
-const DANGER: u32 = 0xF29A93;
-const READY: u32 = 0x86D6A0;
-const PRIMARY_INK: u32 = 0x241A0A;
-const DANGER_FILL: u32 = 0x3A1F20;
+// Palette slots; the colours live in PALETTE so theme and high contrast switch live.
+const CANVAS: usize = 0;
+const PANEL: usize = 1;
+const RAISED: usize = 2;
+const HOVER: usize = 3;
+const LINE: usize = 4;
+const INK: usize = 5;
+const QUIET: usize = 6;
+const GOLD: usize = 7;
+const SELECTION: usize = 8;
+const SELECTION_LINE: usize = 9;
+const DANGER: usize = 10;
+const READY: usize = 11;
+const PRIMARY_INK: usize = 12;
+const DANGER_FILL: usize = 13;
+/// Text on SELECTION: ink normally, highlight text in high contrast.
+const SELECTED_INK: usize = 14;
+type Palette = [u32; 15];
+// Both palettes from App.axaml.
+const DARK: Palette = [0x0B0D10, 0x12151A, 0x1B2027, 0x232A33, 0x262D36, 0xF3F0E9, 0x9BA6B0, 0xE8BE74, 0x2B261A, 0x6B5A36, 0xF29A93, 0x86D6A0, 0x241A0A, 0x3A1F20, 0xF3F0E9];
+const LIGHT: Palette = [0xEEF0F3, 0xFFFFFF, 0xF1F3F5, 0xE6E9ED, 0xDCE1E6, 0x171D22, 0x56636E, 0x855B20, 0xF7EEDC, 0xD9BC85, 0xA5302C, 0x2F7A45, 0x241A0A, 0xFBEAE8, 0x171D22];
+// Windows system colour index per slot, as MainWindow.ApplyHighContrast maps them.
+const HIGH_CONTRAST: [i32; 15] = [5, 5, 15, 15, 8, 8, 8, 13, 13, 13, 8, 8, 14, 5, 14];
+
+thread_local! {
+    static PALETTE: std::cell::Cell<(Palette, bool)> = const { std::cell::Cell::new((DARK, false)) };
+}
+
+fn c(slot: usize) -> Rgba {
+    rgb(PALETTE.get().0[slot])
+}
+
+fn high_contrast() -> bool {
+    PALETTE.get().1
+}
+
+fn system_high_contrast() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok() && hc.dwFlags.contains(HCF_HIGHCONTRASTON)
+}
+
+/// The palette for the saved theme (0 System, 1 Dark, 2 Light), and whether it is high contrast.
+fn palette_for(theme: usize, system_dark: bool) -> (Palette, bool) {
+    if system_high_contrast() {
+        // COLORREF is 0x00BBGGRR.
+        let sys = |i| unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::SYS_COLOR_INDEX(i)) }.swap_bytes() >> 8;
+        return (HIGH_CONTRAST.map(sys), true);
+    }
+    (if theme == 1 || theme == 0 && system_dark { DARK } else { LIGHT }, false)
+}
 const AVATARS: [(u32, u32); 6] = [(0xC9973F, 0x8A5E1E), (0x2F9E8F, 0x1B6B73), (0xC2554D, 0x8A2F3B), (0x7C6BD6, 0x4B3E9E), (0x6E9A4A, 0x3F6B36), (0x5B86C4, 0x34578F)];
 
 const TEXT_FONT: &str = "Segoe UI Variable Text";
@@ -41,7 +78,7 @@ fn argb(argb: u32) -> Hsla {
 }
 
 fn canvas(alpha: u8) -> Hsla {
-    rgba((CANVAS << 8) | alpha as u32).into()
+    rgba(0x0B0D1000 | alpha as u32).into()
 }
 
 fn icon(glyph: char, size: f32) -> Div {
@@ -49,7 +86,7 @@ fn icon(glyph: char, size: f32) -> Div {
 }
 
 fn kbd(text: impl Into<SharedString>) -> Div {
-    div().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(rgb(RAISED)).border_1().border_color(rgb(LINE)).text_size(px(10.)).text_color(rgb(QUIET)).child(text.into())
+    div().px(px(6.)).py(px(2.)).rounded(px(5.)).bg(c(RAISED)).border_1().border_color(c(LINE)).text_size(px(10.)).text_color(c(QUIET)).child(text.into())
 }
 
 fn pill() -> Div {
@@ -60,13 +97,14 @@ fn eyebrow(text: &'static str) -> Div {
     div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xC9D0D6)).child(text)
 }
 
-fn dot(size: f32, color: u32) -> Div {
-    div().size(px(size)).rounded_full().bg(rgb(color))
+fn dot(size: f32, color: Rgba) -> Div {
+    div().size(px(size)).rounded_full().bg(color)
 }
 
 fn primary(id: &'static str, height: f32) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
         .h(px(height))
         .px(px(24.))
         .rounded(px(14.))
@@ -74,9 +112,9 @@ fn primary(id: &'static str, height: f32) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .gap_3()
-        .bg(linear_gradient(180., linear_color_stop(rgb(0xF4D595), 0.), linear_color_stop(rgb(0xDDA650), 1.)))
+        .map(|d| if high_contrast() { d.bg(c(GOLD)) } else { d.bg(linear_gradient(180., linear_color_stop(rgb(0xF4D595), 0.), linear_color_stop(rgb(0xDDA650), 1.))) })
         .shadow(vec![BoxShadow { color: argb(0x59E8BE74), offset: point(px(0.), px(10.)), blur_radius: px(32.), spread_radius: px(0.), inset: false }])
-        .text_color(rgb(PRIMARY_INK))
+        .text_color(c(PRIMARY_INK))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
         .hover(|d| d.opacity(0.9))
@@ -86,6 +124,7 @@ fn primary(id: &'static str, height: f32) -> Stateful<Div> {
 fn glass(id: &'static str, height: f32) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
         .h(px(height))
         .px(px(20.))
         .rounded(px(14.))
@@ -104,6 +143,7 @@ fn glass(id: &'static str, height: f32) -> Stateful<Div> {
 fn subtle(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
         .h(px(40.))
         .flex_1()
         .rounded(px(10.))
@@ -112,9 +152,9 @@ fn subtle(id: &'static str) -> Stateful<Div> {
         .justify_center()
         .gap_2()
         .text_size(px(13.))
-        .text_color(rgb(QUIET))
+        .text_color(c(QUIET))
         .cursor_pointer()
-        .hover(|d| d.bg(rgb(HOVER)))
+        .hover(|d| d.bg(c(HOVER)))
         .active(|d| d.opacity(0.7))
 }
 
@@ -217,6 +257,7 @@ pub struct Launcher {
     advanced: bool,
     keep_capture: bool,
     theme: usize,
+    menu: Option<Point<Pixels>>,
     capture: Option<Capture>,
     capture_generation: usize,
     share: Option<pair::Share>,
@@ -254,14 +295,30 @@ impl Launcher {
         // Never leave capture on (or a share open) behind a closed window.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak.update(cx, |this, _| {
+            weak.update(cx, |this, cx| {
+                // Keep credential writes and transfer startup alive until their result is handled.
+                if this.busy {
+                    this.status("Wait for the current operation to finish before closing.", cx);
+                    return false;
+                }
                 if this.capture.take().is_some() {
                     let _ = runelite::set_capture_enabled(&this.paths, false);
                 }
                 this.share = None;
-            });
-            true
+                true
+            })
+            .unwrap_or(true)
         });
+        // ponytail: 1 s poll, because GPUI only reports ImmersiveColorSet and a high contrast toggle may not send it.
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update_in(cx, |this, window, cx| this.apply_theme(window, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let paths = Paths::from_env();
         let theme = vault::read_text(&paths.vault_root.join("ui-theme.txt")).ok().and_then(|t| THEMES.iter().position(|n| *n == t.trim())).unwrap_or(0);
         let mut this = Self {
@@ -281,6 +338,7 @@ impl Launcher {
             advanced: false,
             keep_capture: false,
             theme,
+            menu: None,
             capture: None,
             capture_generation: 0,
             share: None,
@@ -292,6 +350,8 @@ impl Launcher {
             receive_name,
             _subscriptions: subscriptions,
         };
+        this.apply_theme(window, cx);
+        this.focus.focus(window, cx);
         this.reload(None, cx);
         // Open on the most recently played profile so Enter resumes the last session.
         this.selected = this.profiles.iter().filter_map(|p| Some((parse_time(&p.last_played_at)?, &p.name))).max().map(|(_, n)| n.clone());
@@ -420,9 +480,9 @@ impl Launcher {
             .flex()
             .flex_col()
             .flex_none()
-            .bg(rgb(PANEL))
+            .bg(c(PANEL))
             .border_r_1()
-            .border_color(rgb(LINE))
+            .border_color(c(LINE))
             .px(px(14.))
             .pb(px(14.))
             .child(
@@ -433,7 +493,7 @@ impl Launcher {
                     .gap(px(9.))
                     .pl(px(6.))
                     .child(div().size(px(18.)).rounded(px(5.)).bg(linear_gradient(135., linear_color_stop(rgb(0xF4D595), 0.), linear_color_stop(rgb(0xDDA650), 1.))))
-                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(QUIET)).child("Jagex Switcher")),
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(QUIET)).child("Jagex Switcher")),
             )
             .child(
                 div()
@@ -448,30 +508,37 @@ impl Launcher {
                             .items_center()
                             .justify_between()
                             .px(px(6.))
-                            .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child("Profiles"))
+                            .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child("Profiles"))
                             .child(kbd(self.profiles.len().to_string()).px(px(8.)).py(px(3.)).text_size(px(11.))),
                     )
-                    .child(Input::new(&self.search).prefix(icon('\u{E721}', 13.).text_color(rgb(QUIET))).suffix(kbd("Ctrl F"))),
+                    .child(Input::new(&self.search).prefix(icon('\u{E721}', 13.).text_color(c(QUIET))).suffix(kbd("Ctrl F"))),
             )
             .child(
                 div()
                     .id("profiles")
+                    .role(Role::ListBox)
+                    .aria_label("Profiles")
                     .flex_1()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .when(matches.is_empty(), |d| {
-                        d.child(div().mx(px(12.)).my(px(36.)).text_center().text_size(px(13.)).line_height(px(21.)).text_color(rgb(QUIET)).child(empty))
+                        d.child(div().mx(px(12.)).my(px(36.)).text_center().text_size(px(13.)).line_height(px(21.)).text_color(c(QUIET)).child(empty))
                     })
                     .children(matches.iter().enumerate().map(|(i, p)| {
                         let selected = current.is_some_and(|c| c.name == p.name);
+                        // High contrast puts every line of the selected row in highlight text.
+                        let tone = move |slot| c(if selected && high_contrast() { SELECTED_INK } else { slot });
                         let ready = p.status == CredentialStatus::Ready;
                         let (from, to) = avatar(&p.name);
-                        let name = p.name.clone();
+                        let (name, menu_name) = (p.name.clone(), p.name.clone());
                         let subtitle = if !ready { p.status.label().to_string() } else if p.display_name.trim().is_empty() { "Ready to play".into() } else { p.display_name.clone() };
                         div()
                             .id(("profile", i))
+                            .role(Role::ListBoxOption)
+                            .aria_label(format!("{}, {subtitle}", p.name))
+                            .aria_selected(selected)
                             .flex()
                             .items_center()
                             .gap_3()
@@ -480,9 +547,22 @@ impl Launcher {
                             .border_1()
                             .border_color(transparent_black())
                             .cursor_pointer()
-                            .map(|d| if selected { d.bg(rgb(SELECTION)).border_color(rgb(SELECTION_LINE)) } else { d.hover(|d| d.bg(rgb(RAISED))) })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .map(|d| if selected { d.bg(c(SELECTION)).border_color(c(SELECTION_LINE)) } else { d.hover(|d| d.bg(c(RAISED))) })
+                            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                 this.selected = Some(name.clone());
+                                this.focus.focus(window, cx);
+                                if e.click_count() == 2 {
+                                    this.play(window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                                if this.busy || this.capture.is_some() {
+                                    return;
+                                }
+                                this.selected = Some(menu_name.clone());
+                                this.menu = Some(e.position);
+                                this.focus.focus(window, cx);
                                 cx.notify();
                             }))
                             .child(
@@ -499,7 +579,7 @@ impl Launcher {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(white())
                                     .child(p.name.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string()))
-                                    .child(dot(11., if ready { READY } else { DANGER }).absolute().right(px(-3.)).bottom(px(-3.)).border_2().border_color(rgb(PANEL))),
+                                    .child(dot(11., c(if ready { READY } else { DANGER })).absolute().right(px(-3.)).bottom(px(-3.)).border_2().border_color(c(PANEL))),
                             )
                             .child(
                                 div()
@@ -508,10 +588,10 @@ impl Launcher {
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
-                                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child(p.name.clone()))
-                                    .child(div().truncate().text_size(px(12.)).text_color(rgb(if ready { QUIET } else { DANGER })).child(subtitle)),
+                                    .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(tone(INK)).child(p.name.clone()))
+                                    .child(div().truncate().text_size(px(12.)).text_color(tone(if ready { QUIET } else { DANGER })).child(subtitle)),
                             )
-                            .children(parse_time(&p.last_played_at).map(|t| div().flex_none().text_size(px(11.)).text_color(rgb(QUIET)).opacity(0.8).child(ago(t))))
+                            .children(parse_time(&p.last_played_at).map(|t| div().flex_none().text_size(px(11.)).text_color(tone(QUIET)).opacity(0.8).child(ago(t))))
                     })),
             )
             .child(
@@ -523,18 +603,21 @@ impl Launcher {
                     .child(
                         div()
                             .id("add")
+                            .role(Role::Button)
+                            .aria_label("Add account")
+                            .aria_keyshortcuts("Control+N")
                             .h(px(40.))
                             .rounded(px(10.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .gap(px(10.))
-                            .bg(rgb(RAISED))
+                            .bg(c(RAISED))
                             .border_1()
-                            .border_color(rgb(LINE))
-                            .text_color(rgb(INK))
+                            .border_color(c(LINE))
+                            .text_color(c(INK))
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(HOVER)))
+                            .hover(|d| d.bg(c(HOVER)))
                             .active(|d| d.opacity(0.7))
                             .child(icon('\u{E710}', 13.))
                             .child("Add account")
@@ -544,8 +627,8 @@ impl Launcher {
                         div()
                             .flex()
                             .gap_2()
-                            .child(subtle("transfer").child(icon('\u{E8AB}', 14.)).child("Transfer").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Transfer, window, cx))))
-                            .child(subtle("settings").child(icon('\u{E713}', 14.)).child("Settings").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Settings, window, cx)))),
+                            .child(subtle("transfer").aria_label("Transfer").child(icon('\u{E8AB}', 14.)).child("Transfer").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Transfer, window, cx))))
+                            .child(subtle("settings").aria_label("Settings").child(icon('\u{E713}', 14.)).child("Settings").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Settings, window, cx)))),
                     ),
             )
     }
@@ -567,7 +650,7 @@ impl Launcher {
                 .items_start()
                 .child(
                     pill()
-                        .child(dot(8., if ready { 0x86D6A0 } else { 0xFF8F86 }))
+                        .child(dot(8., rgb(if ready { 0x86D6A0 } else { 0xFF8F86 })))
                         .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if ready { "Ready to launch" } else { p.status.label() })),
                 )
                 .child(div().w_full().mt(px(14.)).font_family(DISPLAY_FONT).text_size(px(46.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).truncate().child(character(p).to_string()))
@@ -578,7 +661,7 @@ impl Launcher {
                         .gap_3()
                         .mt(px(28.))
                         .child(
-                            primary("play", 56.)
+                            primary("play", 56.).aria_label("Play in RuneLite").aria_keyshortcuts("Enter")
                                 .min_w(px(256.))
                                 .text_size(px(16.))
                                 .when(!ready, |d| d.opacity(0.4).cursor_default())
@@ -587,8 +670,8 @@ impl Launcher {
                                 .child(div().ml(px(6.)).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(argb(0x2E241A0A)).text_size(px(10.)).child("Enter"))
                                 .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
                         )
-                        .when(!ready, |d| d.child(glass("reimport", 56.).child(icon('\u{E72C}', 14.)).child("Re-import").on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx)))))
-                        .child(glass("manage", 56.).child(icon('\u{E70F}', 14.)).child("Manage").on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx)))),
+                        .when(!ready, |d| d.child(glass("reimport", 56.).aria_label("Re-import").child(icon('\u{E72C}', 14.)).child("Re-import").on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx)))))
+                        .child(glass("manage", 56.).aria_label("Manage").child(icon('\u{E70F}', 14.)).child("Manage").on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx)))),
                 )
                 .with_animation(
                     // Re-runs whenever the shown character changes.
@@ -602,7 +685,7 @@ impl Launcher {
                 .max_w(px(520.))
                 .flex()
                 .flex_col()
-                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(GOLD)).child("WELCOME"))
+                .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("WELCOME"))
                 .child(div().mt(px(12.)).font_family(DISPLAY_FONT).text_size(px(42.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child("Make yourself at home."))
                 .child(
                     div()
@@ -617,8 +700,8 @@ impl Launcher {
                         .flex()
                         .gap_3()
                         .mt(px(28.))
-                        .child(primary("add-first", 52.).text_size(px(15.)).child(icon('\u{E710}', 13.)).child("Add your first account").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Add, window, cx))))
-                        .child(glass("receive", 52.).child("Receive from another PC").on_click(cx.listener(|this, _, window, cx| {
+                        .child(primary("add-first", 52.).aria_label("Add your first account").text_size(px(15.)).child(icon('\u{E710}', 13.)).child("Add your first account").on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Add, window, cx))))
+                        .child(glass("receive", 52.).aria_label("Receive from another PC").child("Receive from another PC").on_click(cx.listener(|this, _, window, cx| {
                             this.receiving = true;
                             this.open(Dialog::Transfer, window, cx)
                         }))),
@@ -634,7 +717,7 @@ impl Launcher {
             .h_full()
             .overflow_hidden()
             .bg(black())
-            .child(img(self.image.clone()).absolute().top_0().right_0().w(px(LANDSCAPE_SIZE.0) * scale).h(px(LANDSCAPE_SIZE.1) * scale))
+            .when(!high_contrast(), |d| d.child(img(self.image.clone()).absolute().top_0().right_0().w(px(LANDSCAPE_SIZE.0) * scale).h(px(LANDSCAPE_SIZE.1) * scale)))
             .child(band(0.0, 0.2, 0x99, 0x00))
             .child(band(0.2, 0.22, 0x00, 0x1A))
             .child(band(0.42, 0.36, 0x1A, 0xD9))
@@ -646,8 +729,8 @@ impl Launcher {
                         .absolute()
                         .left(px(40.))
                         .top(px(56.))
-                        .child(dot(8., GOLD))
-                        .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(GOLD)).child("CAPTURE ON")),
+                        .child(dot(8., rgb(0xE8BE74)))
+                        .child(div().text_size(px(10.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xE8BE74)).child("CAPTURE ON")),
                 )
             })
             .child(div().absolute().left(px(40.)).right(px(40.)).bottom(px(48.)).child(content))
@@ -700,20 +783,23 @@ fn with_cleanup(paths: &Paths, error: String) -> String {
 }
 
 fn note(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(13.)).line_height(px(21.)).text_color(rgb(QUIET)).child(text.into())
+    div().text_size(px(13.)).line_height(px(21.)).text_color(c(QUIET)).child(text.into())
 }
 
 fn divider() -> Div {
-    div().h(px(1.)).bg(rgb(LINE))
+    div().h(px(1.)).bg(c(LINE))
 }
 
 fn field(label: &'static str, input: &Entity<InputState>) -> Div {
-    div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).text_color(rgb(QUIET)).child(label)).child(Input::new(input))
+    div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(QUIET)).child(label)).child(Input::new(input).aria_label(label))
 }
 
 fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_1()
         .h(px(40.))
         .px(px(16.))
@@ -721,14 +807,14 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgb(RAISED))
+        .bg(c(RAISED))
         .border_1()
-        .border_color(rgb(LINE))
-        .text_color(rgb(INK))
+        .border_color(c(LINE))
+        .text_color(c(INK))
         .cursor_pointer()
-        .hover(|d| d.bg(rgb(HOVER)))
+        .hover(|d| d.bg(c(HOVER)))
         .active(|d| d.opacity(0.7))
-        .child(label.into())
+        .child(label)
 }
 
 fn row() -> Div {
@@ -957,7 +1043,7 @@ impl Launcher {
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.selected.clone() else { return };
+        let Some(name) = self.current_name(cx) else { return };
         let message = format!("Remove '{name}' and its saved credentials from this PC?");
         self.confirm(
             "Remove profile?",
@@ -1016,12 +1102,36 @@ impl Launcher {
         self.run(window, cx, op, |_, message, _, _| message);
     }
 
+    /// Applies the saved theme, following the system for System and always for high contrast.
+    fn apply_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let next = palette_for(self.theme, matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark));
+        if PALETTE.get() == next {
+            return;
+        }
+        PALETTE.set(next);
+        let (p, contrast) = next;
+        let brightness = |c: u32| (c >> 16 & 255) + (c >> 8 & 255) + (c & 255);
+        let dark = brightness(p[INK]) > brightness(p[CANVAS]);
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+        if contrast {
+            // Inputs come from gpui-component's theme; point them at the system colours too.
+            Theme::update(cx, |t| {
+                let h = |slot: usize| Hsla::from(rgb(p[slot]));
+                (t.colors.background, t.colors.foreground, t.colors.border, t.colors.input) = (h(CANVAS), h(INK), h(LINE), h(LINE));
+                (t.colors.muted_foreground, t.colors.caret, t.colors.ring, t.colors.selection) = (h(QUIET), h(INK), h(GOLD), h(SELECTION));
+            });
+        }
+        cx.notify();
+    }
+
     fn set_theme(&mut self, theme: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // ponytail: saved only; applying light and system themes is phase 5.
         let root = &self.paths.vault_root;
         let saved = std::fs::create_dir_all(root).map_err(|e| e.to_string()).and_then(|()| vault::write_atomic(&root.join("ui-theme.txt"), THEMES[theme]));
         match saved {
-            Ok(()) => self.theme = theme,
+            Ok(()) => {
+                self.theme = theme;
+                self.apply_theme(window, cx);
+            }
             Err(e) => self.fail(e, window, cx),
         }
         cx.notify();
@@ -1114,9 +1224,12 @@ impl Launcher {
     }
 
     fn segmented(&self, id: &'static str, labels: &[&'static str], active: usize, cx: &mut Context<Self>, select: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Copy + 'static) -> Div {
-        div().flex().gap_1().p(px(4.)).rounded(px(12.)).bg(rgb(CANVAS)).children(labels.iter().enumerate().map(|(i, label)| {
+        div().flex().gap_1().p(px(4.)).rounded(px(12.)).bg(c(CANVAS)).children(labels.iter().enumerate().map(|(i, label)| {
             div()
                 .id((id, i))
+                .role(Role::RadioButton)
+                .aria_label(*label)
+                .aria_toggled(if i == active { Toggled::True } else { Toggled::False })
                 .flex_1()
                 .h(px(34.))
                 .rounded(px(9.))
@@ -1126,7 +1239,7 @@ impl Launcher {
                 .justify_center()
                 .text_size(px(13.))
                 .cursor_pointer()
-                .map(|d| if i == active { d.bg(rgb(SELECTION)).border_color(rgb(SELECTION_LINE)).text_color(rgb(INK)) } else { d.border_color(transparent_black()).text_color(rgb(QUIET)).hover(|d| d.bg(rgb(HOVER))) })
+                .map(|d| if i == active { d.bg(c(SELECTION)).border_color(c(SELECTION_LINE)).text_color(c(SELECTED_INK)) } else { d.border_color(transparent_black()).text_color(c(QUIET)).hover(|d| d.bg(c(HOVER))) })
                 .child(*label)
                 .on_click(cx.listener(move |this, _, window, cx| select(this, i, window, cx)))
         }))
@@ -1137,7 +1250,7 @@ impl Launcher {
         match dialog {
             Dialog::Add => body
                 .child(field("Profile name (optional)", &self.profile_name))
-                .child(primary("capture", 44.).text_size(px(14.)).child("Open launcher & capture").on_click(cx.listener(|this, _, window, cx| this.start_capture(window, cx))))
+                .child(primary("capture", 44.).aria_label("Open launcher & capture").text_size(px(14.)).child("Open launcher & capture").on_click(cx.listener(|this, _, window, cx| this.start_capture(window, cx))))
                 .child(note("Jagex Launcher opens. Sign in, choose RuneLite and start the character you want to save."))
                 .child(divider())
                 .child(note("Already signed in? Add Current imports the login RuneLite last wrote to this PC."))
@@ -1151,25 +1264,25 @@ impl Launcher {
                 body.children(steps.iter().enumerate().map(|(i, step)| {
                     let mark = div().size(px(24.)).flex_none().rounded_full().flex().items_center().justify_center().text_size(px(12.));
                     let mark = if i < stage {
-                        mark.bg(rgb(READY)).text_color(rgb(PRIMARY_INK)).child("\u{2713}")
+                        mark.bg(c(READY)).text_color(c(PRIMARY_INK)).child("\u{2713}")
                     } else if i == stage {
-                        mark.border_2().border_color(rgb(GOLD)).text_color(rgb(GOLD)).child((i + 1).to_string())
+                        mark.border_2().border_color(c(GOLD)).text_color(c(GOLD)).child((i + 1).to_string())
                     } else {
-                        mark.border_1().border_color(rgb(LINE)).text_color(rgb(QUIET)).child((i + 1).to_string())
+                        mark.border_1().border_color(c(LINE)).text_color(c(QUIET)).child((i + 1).to_string())
                     };
-                    div().flex().items_center().gap_3().child(mark).child(div().text_size(px(14.)).text_color(rgb(if i <= stage { INK } else { QUIET })).child(*step))
+                    div().flex().items_center().gap_3().child(mark).child(div().text_size(px(14.)).text_color(c(if i <= stage { INK } else { QUIET })).child(*step))
                 }))
-                .child(div().relative().h(px(4.)).rounded_full().overflow_hidden().bg(rgb(RAISED)).child(div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(rgb(GOLD)).with_animation(
+                .child(div().relative().h(px(4.)).rounded_full().overflow_hidden().bg(c(RAISED)).child(div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(c(GOLD)).with_animation(
                     "capture-progress",
                     Animation::new(Duration::from_millis(1400)).repeat(),
                     |d, t| d.left(relative(-0.3 + 1.3 * t)),
                 )))
-                .child(div().text_size(px(13.)).text_color(rgb(GOLD)).child(self.capture.as_ref().map_or("", |c| c.text)))
+                .child(div().text_size(px(13.)).text_color(c(GOLD)).child(self.capture.as_ref().map_or("", |c| c.text)))
                 .child(button("cancel-capture", "Cancel capture").flex_none().on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
             }
             Dialog::Manage => body
                 .child(field("Profile name", &self.rename_name))
-                .child(primary("save-name", 44.).text_size(px(14.)).child("Save name").on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))))
+                .child(primary("save-name", 44.).aria_label("Save name").text_size(px(14.)).child("Save name").on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))))
                 .child(divider())
                 .child(note("Re-import replaces this profile's saved session with the current RuneLite login."))
                 .child(
@@ -1178,7 +1291,7 @@ impl Launcher {
                         .child(button("manage-vault", "Open vault folder").on_click(cx.listener(|this, _, window, cx| this.open_vault(window, cx)))),
                 )
                 .child(divider())
-                .child(button("remove", "Remove profile").flex_none().text_color(rgb(DANGER)).on_click(cx.listener(|this, _, window, cx| this.remove(window, cx)))),
+                .child(button("remove", "Remove profile").flex_none().text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.remove(window, cx)))),
             Dialog::Transfer => {
                 let modes = self.segmented("transfer-mode", &["Send", "Receive"], self.receiving as usize, cx, |this, i, window, cx| {
                     this.receiving = i == 1;
@@ -1191,18 +1304,18 @@ impl Launcher {
                         .child(field("Pair URL", &self.pair_url))
                         .child(field("Pair code", &self.pair_code))
                         .child(field("Import as (optional)", &self.receive_name))
-                        .child(primary("receive-profile", 44.).text_size(px(14.)).child("Receive profile").on_click(cx.listener(|this, _, window, cx| this.receive(window, cx))))
+                        .child(primary("receive-profile", 44.).aria_label("Receive profile").text_size(px(14.)).child("Receive profile").on_click(cx.listener(|this, _, window, cx| this.receive(window, cx))))
                 } else if let Some(share) = &self.share {
                     let shown = |label: &'static str, value: String, mono: bool| {
-                        div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).text_color(rgb(QUIET)).child(label)).child(
+                        div().flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(QUIET)).child(label)).child(
                             div()
                                 .px(px(12.))
                                 .py(px(9.))
                                 .rounded(px(8.))
-                                .bg(rgb(CANVAS))
+                                .bg(c(CANVAS))
                                 .border_1()
-                                .border_color(rgb(LINE))
-                                .text_color(rgb(INK))
+                                .border_color(c(LINE))
+                                .text_color(c(INK))
                                 .when(mono, |d| d.font_family("Cascadia Mono").text_size(px(20.)))
                                 .child(value),
                         )
@@ -1210,11 +1323,11 @@ impl Launcher {
                     body.child(note("Share these details with your other PC. One import only; the share expires in 15 minutes. Keep this app open."))
                         .child(shown("Pair URL", share.tunnel_url.clone(), false))
                         .child(shown("Pair code", share.code.clone(), true))
-                        .child(primary("copy-pair", 44.).text_size(px(14.)).child("Copy pair info").on_click(cx.listener(|this, _, _, cx| {
+                        .child(primary("copy-pair", 44.).aria_label("Copy pair info").text_size(px(14.)).child("Copy pair info").on_click(cx.listener(|this, _, _, cx| {
                             let message = this.copy_pair(cx);
                             this.status(message, cx)
                         })))
-                        .child(button("stop-share", "Stop sharing").flex_none().text_color(rgb(DANGER)).on_click(cx.listener(|this, _, _, cx| this.stop_share(cx))))
+                        .child(button("stop-share", "Stop sharing").flex_none().text_color(c(DANGER)).on_click(cx.listener(|this, _, _, cx| this.stop_share(cx))))
                 } else {
                     let selected = self.current_name(cx);
                     body.child(note(match &selected {
@@ -1222,7 +1335,7 @@ impl Launcher {
                         None => "Select a saved profile first, or choose Receive to import one from another PC.".into(),
                     }))
                     .child(
-                        primary("create-pair", 44.)
+                        primary("create-pair", 44.).aria_label("Create secure pair")
                             .text_size(px(14.))
                             .child("Create secure pair")
                             .when(selected.is_none(), |d| d.opacity(0.4).cursor_default())
@@ -1233,7 +1346,7 @@ impl Launcher {
             Dialog::Settings => {
                 let theme = self.segmented("theme", &THEMES, self.theme, cx, |this, i, window, cx| this.set_theme(i, window, cx));
                 let body = body
-                    .child(div().text_size(px(12.)).text_color(rgb(QUIET)).child("Appearance"))
+                    .child(div().text_size(px(12.)).text_color(c(QUIET)).child("Appearance"))
                     .child(theme)
                     .child(divider())
                     .child(note("Profiles live in a Windows-encrypted vault on this PC. Nothing is uploaded."))
@@ -1241,7 +1354,7 @@ impl Launcher {
                     .child(divider())
                     .child(note("Shortcuts:  Enter play  \u{00B7}  Ctrl+F search  \u{00B7}  Ctrl+N add  \u{00B7}  F2 manage  \u{00B7}  Del remove  \u{00B7}  F5 refresh"))
                     .child(
-                        subtle("advanced").flex_none().child(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).on_click(cx.listener(|this, _, _, cx| {
+                        subtle("advanced").flex_none().aria_label(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).child(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
                             cx.notify()
                         })),
@@ -1254,6 +1367,9 @@ impl Launcher {
                     .child(
                         div()
                             .id("keep-capture")
+                            .role(Role::CheckBox)
+                            .aria_label("Keep capture enabled when playing")
+                            .aria_toggled(if keep { Toggled::True } else { Toggled::False })
                             .flex()
                             .items_center()
                             .gap(px(10.))
@@ -1267,9 +1383,9 @@ impl Launcher {
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(12.))
-                                    .map(|d| if keep { d.bg(rgb(GOLD)).border_color(rgb(GOLD)).text_color(rgb(PRIMARY_INK)).child("\u{2713}") } else { d.border_color(rgb(QUIET)) }),
+                                    .map(|d| if keep { d.bg(c(GOLD)).border_color(c(GOLD)).text_color(c(PRIMARY_INK)).child("\u{2713}") } else { d.border_color(c(QUIET)) }),
                             )
-                            .child(div().text_color(rgb(INK)).child("Keep capture enabled when playing"))
+                            .child(div().text_color(c(INK)).child("Keep capture enabled when playing"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.keep_capture = !this.keep_capture;
                                 cx.notify()
@@ -1291,12 +1407,12 @@ impl Launcher {
                             .child(button("enable-capture", "Enable capture").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::set_capture_enabled(p, true).map(|()| "Capture enabled.".into())))))
                             .child(button("disable-capture", "Disable capture").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::set_capture_enabled(p, false).map(|()| "Capture disabled.".into()))))),
                     )
-                    .child(button("forget-all", "Forget all profiles").flex_none().text_color(rgb(DANGER)).on_click(cx.listener(|this, _, window, cx| this.forget_all(window, cx))))
+                    .child(button("forget-all", "Forget all profiles").flex_none().text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.forget_all(window, cx))))
             }
             Dialog::Confirm { accept, .. } => body.child(
                 row()
                     .child(button("confirm-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
-                    .child(button("confirm-accept", *accept).bg(rgb(DANGER_FILL)).border_color(rgb(DANGER)).text_color(rgb(DANGER)).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx)))),
+                    .child(button("confirm-accept", *accept).bg(c(DANGER_FILL)).border_color(c(DANGER)).text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx)))),
             ),
             Dialog::Error(_) => body.child(button("error-ok", "OK").flex_none().on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))),
         }
@@ -1314,6 +1430,8 @@ impl Launcher {
         };
         let card = div()
             .id("card")
+            .role(Role::Dialog)
+            .aria_label(title.clone())
             .w(px(460.))
             .max_h(px(590.))
             .flex()
@@ -1322,9 +1440,9 @@ impl Launcher {
             .px(px(26.))
             .py(px(24.))
             .rounded(px(18.))
-            .bg(rgb(PANEL))
+            .bg(c(PANEL))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(c(LINE))
             .shadow(vec![BoxShadow { color: argb(0x99000000), offset: point(px(0.), px(32.)), blur_radius: px(96.), spread_radius: px(0.), inset: false }])
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
@@ -1338,21 +1456,23 @@ impl Launcher {
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).child(title))
-                            .child(div().text_size(px(13.)).line_height(px(20.)).text_color(rgb(QUIET)).child(subtitle)),
+                            .child(div().font_family(DISPLAY_FONT).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(INK)).child(title))
+                            .child(div().text_size(px(13.)).line_height(px(20.)).text_color(c(QUIET)).child(subtitle)),
                     )
                     .child(
                         div()
                             .id("dialog-close")
+                            .role(Role::Button)
+                            .aria_label("Close")
                             .size(px(32.))
                             .flex_none()
                             .rounded(px(8.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(QUIET))
+                            .text_color(c(QUIET))
                             .cursor_pointer()
-                            .hover(|d| d.bg(rgb(HOVER)))
+                            .hover(|d| d.bg(c(HOVER)))
                             .child(icon('\u{E8BB}', 11.))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
@@ -1366,10 +1486,10 @@ impl Launcher {
                         .px(px(12.))
                         .py(px(10.))
                         .rounded(px(10.))
-                        .bg(rgb(DANGER_FILL))
+                        .bg(c(DANGER_FILL))
                         .border_1()
-                        .border_color(rgb(DANGER))
-                        .text_color(rgb(DANGER))
+                        .border_color(c(DANGER))
+                        .text_color(c(DANGER))
                         .child(icon('\u{E783}', 14.).mt(px(2.)))
                         .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).child(error)),
                 )
@@ -1391,6 +1511,96 @@ impl Launcher {
     }
 }
 
+impl Launcher {
+    fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        if let Some(dialog) = &self.dialog {
+            match key {
+                "escape" => self.close(window, cx),
+                "enter" if matches!(dialog, Dialog::Confirm { .. } | Dialog::Error(_)) => self.accept_or_close(window, cx),
+                _ => return,
+            }
+            return cx.stop_propagation();
+        }
+        if self.menu.take().is_some() {
+            cx.notify();
+            if key == "escape" {
+                return cx.stop_propagation();
+            }
+        }
+        if self.busy || self.capture.is_some() {
+            return;
+        }
+        let in_search = self.search.focus_handle(cx).is_focused(window);
+        let ctrl = e.keystroke.modifiers == Modifiers::control();
+        match key {
+            "f5" => {
+                self.reload(None, cx);
+                self.status("Profiles refreshed.", cx);
+            }
+            "f" if ctrl => self.search.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            }),
+            "n" if ctrl => self.open(Dialog::Add, window, cx),
+            "escape" if in_search && !self.search.read(cx).value().is_empty() => set(&self.search, "", window, cx),
+            // Type to filter, arrow to pick, Enter to play, all without leaving the search box.
+            "up" | "down" if in_search => {
+                let matches = self.matches(cx);
+                let Some(i) = self.current(&matches).and_then(|c| matches.iter().position(|p| p.name == c.name)) else { return };
+                let i = if key == "down" { (i + 1).min(matches.len() - 1) } else { i.saturating_sub(1) };
+                self.selected = Some(matches[i].name.clone());
+                cx.notify();
+            }
+            "f2" => self.open_manage(window, cx),
+            "delete" if !in_search => self.remove(window, cx),
+            "enter" => self.play(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn context_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let items: [(&'static str, fn(&mut Self, &mut Window, &mut Context<Self>)); 4] =
+            [("Play in RuneLite", Self::play), ("Rename / manage", Self::open_manage), ("Re-import", Self::reimport), ("Remove", Self::remove)];
+        div()
+            .id("menu")
+            .role(Role::Menu)
+            .w(px(196.))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .bg(c(PANEL))
+            .border_1()
+            .border_color(c(LINE))
+            .shadow(vec![BoxShadow { color: argb(0x59000000), offset: point(px(0.), px(8.)), blur_radius: px(24.), spread_radius: px(0.), inset: false }])
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .children(items.into_iter().map(|(label, action)| {
+                div()
+                    .id(label)
+                    .role(Role::MenuItem)
+                    .aria_label(label)
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .text_color(c(INK))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(HOVER)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu = None;
+                        action(this, window, cx);
+                        cx.notify();
+                    }))
+            }))
+    }
+}
+
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
@@ -1401,19 +1611,11 @@ impl Render for Launcher {
         let dialog_open = dialog.is_some();
         div()
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let Some(dialog) = &this.dialog else { return };
-                match e.keystroke.key.as_str() {
-                    "escape" => this.close(window, cx),
-                    "enter" if matches!(dialog, Dialog::Confirm { .. } | Dialog::Error(_)) => this.accept_or_close(window, cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key_down(e, window, cx)))
             .size_full()
             .relative()
             .flex()
-            .bg(rgb(CANVAS))
+            .bg(c(CANVAS))
             .font_family(TEXT_FONT)
             .text_size(px(14.))
             .child(sidebar)
@@ -1435,7 +1637,7 @@ impl Render for Launcher {
             .when(self.busy, |d| {
                 d.child(
                     div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(
-                        div().absolute().top_0().h_full().w(relative(0.3)).bg(rgb(GOLD)).with_animation(
+                        div().absolute().top_0().h_full().w(relative(0.3)).bg(c(GOLD)).with_animation(
                             "busy",
                             Animation::new(Duration::from_millis(1200)).repeat(),
                             |d, t| d.left(relative(-0.3 + 1.3 * t)),
@@ -1443,6 +1645,7 @@ impl Render for Launcher {
                     ),
                 )
             })
+            .when_some(self.menu, |d, position| d.child(deferred(anchored().position(position).child(self.context_menu(cx)))))
             .children(dialog)
             .child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().bg(transparent_black()).border_0()))
     }
@@ -1451,7 +1654,7 @@ impl Render for Launcher {
 pub fn run() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
         gpui_kit::init(cx);
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+        Theme::change(ThemeMode::Dark, None, cx);
         let bounds = Bounds::centered(None, size(px(1160.), px(760.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
