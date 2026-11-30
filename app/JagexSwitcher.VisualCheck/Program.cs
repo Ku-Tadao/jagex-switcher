@@ -205,8 +205,61 @@ internal static class Program
         list = Find<ListBox>("ProfileList");
         list.SelectedItem = list.Items.Cast<ProfileInfo>().Single(p => p.Name == "Main");
         Capture("readme");
+        if (args.Contains("--demo")) Demo();
         window.Close();
         Console.WriteLine($"PASS: service self-check, UI import/rename/removal, search, draft retention, transfer rejection/loopback receive/copy/stop, capture cancellation, keyboard, minimum-size and theme renders. {output}");
+
+        // Stills for the README animation (docs/assets/launcher.webp): the same sample vault, one frame per UI state.
+        void Demo()
+        {
+            Directory.CreateDirectory(Path.Combine(output, "demo"));
+            void Call(string method, params object[] a) => typeof(MainWindow).GetMethod(method, Private)!.Invoke(window, a);
+            void Set(string field, object? value) => typeof(MainWindow).GetField(field, Private)!.SetValue(window, value);
+            void Select(string profile) => list.SelectedItem = list.Items.Cast<ProfileInfo>().Single(p => p.Name == profile);
+            void Type(TextBox box, string text, string frame)
+            {
+                box.Focus();
+                for (var n = 0; n <= text.Length; n++) { box.Text = text[..n]; box.CaretIndex = n; Capture($"demo/{frame}-{n}"); }
+            }
+
+            Capture("demo/main");
+            Select("Ironman"); Capture("demo/ironman");
+            Select("Skiller"); Capture("demo/skiller");
+            Type(Find<TextBox>("SearchBox"), "wil", "search");
+            Find<TextBox>("SearchBox").Text = ""; list.Focus(); Capture("demo/pure");
+
+            Click("AddButton"); Pump();
+            Type(Field<TextBox>("profileName"), "Alt", "add");
+            Set("captureActive", true);
+            var stages = new[] { "Opening Jagex Launcher…", "Launcher detected. Start your character in RuneLite.", "RuneLite detected. Waiting for the captured session…", "Session found. Verifying…" };
+            for (var s = 0; s < stages.Length; s++)
+            {
+                Call("SetCaptureStage", s, stages[s]);
+                if (s == 0) Call("ShowCapture");
+                Capture($"demo/capture-{s}");
+            }
+            Set("captureActive", false);
+            Seed("Alt", "Ember Fox");
+            Field<TextBox>("profileName").Text = "";
+            Call("LoadProfiles", "Alt"); Call("HideDialog"); Call("SetStatus", "Saved 'Alt'. Capture is now off.");
+            Capture("demo/saved");
+            Find<Border>("Toast").Opacity = 0; Capture("demo/alt");
+
+            Click("TransferButton"); Capture("demo/transfer");
+            using var demoListener = new HttpListener();
+            using var demoShare = new SwitcherService.PairTransferSession(demoListener, 0, "unused", new SwitcherService.PairTransferPackage(), "48207193");
+            typeof(SwitcherService.PairTransferSession).GetProperty("TunnelUrl")!.SetValue(demoShare, "https://quiet-amber-bridge.trycloudflare.com");
+            Set("activeTransfer", demoShare); Call("ShowTransfer"); Call("SetStatus", "Pair info copied. Keep the app open until the other PC imports it.");
+            Capture("demo/pair");
+            Set("activeTransfer", null); Escape();
+
+            Click("SettingsButton"); Capture("demo/settings-dark");
+            Click("Light"); Capture("demo/settings-light");
+            Escape(); Find<Border>("Toast").Opacity = 0; Capture("demo/light");
+            Click("SettingsButton"); Click("Dark"); Escape();
+            Select("Main"); Find<Border>("Toast").Opacity = 0; Capture("demo/main5");
+            Call("SetStatus", "Launched 'Main' in RuneLite."); Capture("demo/launched");
+        }
 
         void Seed(string name, string character)
         {
