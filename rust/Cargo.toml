@@ -23,3 +23,6 @@ strip = true
 [dev-dependencies]
 # Same crate gpui-kit uses; only adds the headless TestApp.
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
+
+[build-dependencies]
+winresource = "0.1.34"

@@ -31,7 +31,9 @@ fn single_instance() -> bool {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MessageBoxW};
     use windows::core::w;
-    let created = unsafe { CreateMutexW(None, true, w!(r"Local\JagexSwitcher.SingleInstance")) };
+    // Debug builds use their own name so they run next to the installed app.
+    let name = if cfg!(debug_assertions) { w!(r"Local\JagexSwitcher.SingleInstance.Dev") } else { w!(r"Local\JagexSwitcher.SingleInstance") };
+    let created = unsafe { CreateMutexW(None, true, name) };
     if created.is_ok() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
         return true; // the handle leaks on purpose; Windows releases it at exit
     }

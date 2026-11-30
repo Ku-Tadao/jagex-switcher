@@ -43,6 +43,17 @@ thread_local! {
     static PALETTE: std::cell::Cell<(Palette, bool)> = const { std::cell::Cell::new((DARK, false)) };
 }
 
+thread_local! {
+    /// False while a dialog is up, so Tab stays inside it.
+    static TAB: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Makes a button a Tab stop whose border turns gold when the keyboard focuses it.
+/// The button brings the border; a shadow ring would fill clear buttons and clip in scroll areas.
+fn focusable(d: Stateful<Div>) -> Stateful<Div> {
+    d.when(TAB.get(), |d| d.tab_index(0)).focus_visible(|s| s.border_color(c(GOLD)))
+}
+
 fn c(slot: usize) -> Rgba {
     rgb(PALETTE.get().0[slot])
 }
@@ -112,13 +123,26 @@ fn primary(id: &'static str, height: f32) -> Stateful<Div> {
         .items_center()
         .justify_center()
         .gap_3()
-        .map(|d| if high_contrast() { d.bg(c(GOLD)) } else { d.bg(linear_gradient(180., linear_color_stop(rgb(0xF4D595), 0.), linear_color_stop(rgb(0xDDA650), 1.))) })
-        .shadow(vec![BoxShadow { color: argb(0x59E8BE74), offset: point(px(0.), px(10.)), blur_radius: px(32.), spread_radius: px(0.), inset: false }])
         .text_color(c(PRIMARY_INK))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        .hover(|d| d.opacity(0.9))
-        .active(|d| d.opacity(0.7))
+        .map(|d| {
+            if high_contrast() {
+                return d.bg(c(GOLD)).hover(|d| d.opacity(0.9)).active(|d| d.opacity(0.7));
+            }
+            let gold = |top, bottom| linear_gradient(180., linear_color_stop(rgb(top), 0.), linear_color_stop(rgb(bottom), 1.));
+            let glow = |alpha: u32, blur| vec![BoxShadow { color: argb(alpha << 24 | 0xE8BE74), offset: point(px(0.), px(10.)), blur_radius: px(blur), spread_radius: px(0.), inset: false }];
+            // Only the big stage buttons glow; on a dialog panel the glow reads as a smudge.
+            let glow = move |alpha, blur| if height > 50. { glow(alpha, blur) } else { vec![] };
+            d.bg(gold(0xF4D595, 0xDDA650))
+                .shadow(glow(0x59, 32.))
+                .hover(move |d| d.bg(gold(0xF9E0AC, 0xE6B462)).shadow(glow(0x80, 40.)))
+                .active(move |d| d.bg(gold(0xE3BE78, 0xC8923F)).shadow(glow(0x40, 20.)))
+        })
+        .border_2()
+        .border_color(transparent_black())
+        .map(focusable)
+        .focus_visible(|s| s.border_color(c(PRIMARY_INK)))
 }
 
 fn glass(id: &'static str, height: f32) -> Stateful<Div> {
@@ -137,7 +161,8 @@ fn glass(id: &'static str, height: f32) -> Stateful<Div> {
         .text_color(white())
         .cursor_pointer()
         .hover(|d| d.bg(argb(0x8C101317)).border_color(argb(0x73FFFFFF)))
-        .active(|d| d.opacity(0.7))
+        .active(|d| d.bg(argb(0xB3101317)))
+        .map(focusable)
 }
 
 fn subtle(id: &'static str) -> Stateful<Div> {
@@ -154,8 +179,11 @@ fn subtle(id: &'static str) -> Stateful<Div> {
         .text_size(px(13.))
         .text_color(c(QUIET))
         .cursor_pointer()
-        .hover(|d| d.bg(c(HOVER)))
+        .border_1()
+        .border_color(transparent_black())
+        .hover(|d| d.bg(c(HOVER)).text_color(c(INK)))
         .active(|d| d.opacity(0.7))
+        .map(focusable)
 }
 
 // GPUI gradients take two stops; stacked bands make the five-stop overlay.
@@ -284,6 +312,12 @@ impl Launcher {
                 cx.notify();
             }
         })];
+        // The search box is the one Tab stop left behind a dialog's scrim; Tab steps over it.
+        subscriptions.push(cx.on_focus(&search.focus_handle(cx), window, |this, window, cx| {
+            if this.dialog.is_some() {
+                if window.modifiers().shift { window.focus_prev(cx) } else { window.focus_next(cx) }
+            }
+        }));
         // Enter in any dialog field runs that dialog's primary button.
         for input in [&profile_name, &rename_name, &pair_url, &pair_code, &receive_name] {
             subscriptions.push(cx.subscribe_in(input, window, |this, _, e: &InputEvent, window, cx| {
@@ -618,6 +652,7 @@ impl Launcher {
                             .cursor_pointer()
                             .hover(|d| d.bg(c(HOVER)))
                             .active(|d| d.opacity(0.7))
+                            .map(focusable)
                             .child(icon('\u{E710}', 13.))
                             .child("Add account")
                             .on_click(cx.listener(|this, _, window, cx| this.open(Dialog::Add, window, cx))),
@@ -659,17 +694,23 @@ impl Launcher {
                         .flex()
                         .gap_3()
                         .mt(px(28.))
-                        .child(
+                        .child(if ready {
                             primary("play", 56.).aria_label("Play in RuneLite").aria_keyshortcuts("Enter")
                                 .min_w(px(256.))
                                 .text_size(px(16.))
-                                .when(!ready, |d| d.opacity(0.4).cursor_default())
                                 .child(icon('\u{E768}', 16.))
                                 .child("Play in RuneLite")
                                 .child(div().ml(px(6.)).px(px(7.)).py(px(2.)).rounded(px(5.)).bg(argb(0x2E241A0A)).text_size(px(10.)).child("Enter"))
-                                .on_click(cx.listener(|this, _, window, cx| this.play(window, cx))),
-                        )
-                        .when(!ready, |d| d.child(glass("reimport", 56.).aria_label("Re-import").child(icon('\u{E72C}', 14.)).child("Re-import").on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx)))))
+                                .on_click(cx.listener(|this, _, window, cx| this.play(window, cx)))
+                        } else {
+                            // A profile that cannot launch offers the fix as its main action.
+                            primary("reimport", 56.).aria_label("Re-import session")
+                                .min_w(px(256.))
+                                .text_size(px(16.))
+                                .child(icon('\u{E72C}', 15.))
+                                .child("Re-import session")
+                                .on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx)))
+                        })
                         .child(glass("manage", 56.).aria_label("Manage").child(icon('\u{E70F}', 14.)).child("Manage").on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx)))),
                 )
                 .with_animation(
@@ -813,6 +854,7 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<
         .cursor_pointer()
         .hover(|d| d.bg(c(HOVER)))
         .active(|d| d.opacity(0.7))
+        .map(focusable)
         .child(label)
 }
 
@@ -1239,6 +1281,7 @@ impl Launcher {
                 .text_size(px(13.))
                 .cursor_pointer()
                 .map(|d| if i == active { d.bg(c(SELECTION)).border_color(c(SELECTION_LINE)).text_color(c(SELECTED_INK)) } else { d.border_color(transparent_black()).text_color(c(QUIET)).hover(|d| d.bg(c(HOVER))) })
+                .map(focusable)
                 .child(*label)
                 .on_click(cx.listener(move |this, _, window, cx| select(this, i, window, cx)))
         }))
@@ -1351,7 +1394,12 @@ impl Launcher {
                     .child(note("Profiles live in a Windows-encrypted vault on this PC. Nothing is uploaded."))
                     .child(button("settings-vault", "Open vault folder").flex_none().on_click(cx.listener(|this, _, window, cx| this.open_vault(window, cx))))
                     .child(divider())
-                    .child(note("Shortcuts:  Enter play  \u{00B7}  Ctrl+F search  \u{00B7}  Ctrl+N add  \u{00B7}  F2 manage  \u{00B7}  Del remove  \u{00B7}  F5 refresh"))
+                    .child(div().text_size(px(12.)).text_color(c(QUIET)).child("Shortcuts"))
+                    .child(div().flex().flex_wrap().gap_y(px(10.)).children(
+                        [("Enter", "Play"), ("\u{2191} \u{2193}", "Pick profile"), ("Ctrl F", "Search"), ("Ctrl N", "Add account"), ("F2", "Manage"), ("Del", "Remove"), ("F5", "Refresh")]
+                            .map(|(keys, what)| div().w(relative(0.33)).flex().items_center().gap(px(8.)).child(kbd(keys).text_size(px(11.))).child(div().text_size(px(12.)).text_color(c(INK)).child(what))),
+                    ))
+                    .child(divider())
                     .child(
                         subtle("advanced").flex_none().aria_label(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).child(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
@@ -1359,7 +1407,7 @@ impl Launcher {
                         })),
                     );
                 if !self.advanced {
-                    return body;
+                    return body.child(div().text_center().text_size(px(11.)).text_color(c(QUIET)).opacity(0.7).child(concat!("Jagex Switcher ", env!("APP_VERSION"))));
                 }
                 let keep = self.keep_capture;
                 body.child(note("Capture can write live session credentials to disk. Normal Play turns it off. Only keep it enabled while troubleshooting."))
@@ -1372,7 +1420,12 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(px(10.))
+                            .p(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(transparent_black())
                             .cursor_pointer()
+                            .map(focusable)
                             .child(
                                 div()
                                     .size(px(18.))
@@ -1417,7 +1470,7 @@ impl Launcher {
         }
     }
 
-    fn dialog_layer(&self, dialog: &Dialog, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn dialog_layer(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (title, subtitle): (SharedString, SharedString) = match dialog {
             Dialog::Add => ("Add an account".into(), "Save a character once. Launch it from here every time after.".into()),
             Dialog::Capture => ("Waiting for your character".into(), "Keep this window open while the session is captured.".into()),
@@ -1471,7 +1524,11 @@ impl Launcher {
                             .justify_center()
                             .text_color(c(QUIET))
                             .cursor_pointer()
-                            .hover(|d| d.bg(c(HOVER)))
+                            .border_1()
+                            .border_color(transparent_black())
+                            .hover(|d| d.bg(c(HOVER)).text_color(c(INK)))
+                            .active(|d| d.opacity(0.7))
+                            .map(focusable)
                             .child(icon('\u{E8BB}', 11.))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
                     ),
@@ -1504,9 +1561,10 @@ impl Launcher {
             .pt(px(56.))
             .pb(px(24.))
             .px(px(24.))
-            .bg(argb(0xA6080A0D))
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .child(card.with_animation(("dialog", dialog.key()), Animation::new(Duration::from_millis(220)).with_easing(ease_out_cubic), |d, t| d.opacity(t).mt(px(12. * (1. - t)))))
+            // One id for every dialog: moving between them keeps the scrim still.
+            .with_animation("scrim-in", Animation::new(Duration::from_millis(180)), |d, t| d.bg(argb(((166. * t) as u32) << 24 | 0x080A0D)))
     }
 }
 
@@ -1516,7 +1574,8 @@ impl Launcher {
         if let Some(dialog) = &self.dialog {
             match key {
                 "escape" => self.close(window, cx),
-                "enter" if matches!(dialog, Dialog::Confirm { .. } | Dialog::Error(_)) => self.accept_or_close(window, cx),
+                // A Tab-focused button (Cancel, say) keeps its own Enter.
+                "enter" if self.focus.is_focused(window) && matches!(dialog, Dialog::Confirm { .. } | Dialog::Error(_)) => self.accept_or_close(window, cx),
                 _ => return,
             }
             return cx.stop_propagation();
@@ -1544,7 +1603,7 @@ impl Launcher {
             "n" if ctrl => self.open(Dialog::Add, window, cx),
             "escape" if in_search && !self.search.read(cx).value().is_empty() => set(&self.search, "", window, cx),
             // Type to filter, arrow to pick, Enter to play, all without leaving the search box.
-            "up" | "down" if in_search => {
+            "up" | "down" => {
                 let matches = self.matches(cx);
                 let Some(i) = self.current(&matches).and_then(|c| matches.iter().position(|p| p.name == c.name)) else { return };
                 let i = if key == "down" { (i + 1).min(matches.len() - 1) } else { i.saturating_sub(1) };
@@ -1553,20 +1612,24 @@ impl Launcher {
             }
             "f2" => self.open_manage(window, cx),
             "delete" if !in_search => self.remove(window, cx),
-            "enter" => self.play(window, cx),
+            "enter" if in_search || self.focus.is_focused(window) => self.play(window, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
     fn context_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let items: [(&'static str, fn(&mut Self, &mut Window, &mut Context<Self>)); 4] =
-            [("Play in RuneLite", Self::play), ("Rename / manage", Self::open_manage), ("Re-import", Self::reimport), ("Remove", Self::remove)];
+        let items: [(char, &'static str, &'static str, fn(&mut Self, &mut Window, &mut Context<Self>)); 4] = [
+            ('\u{E768}', "Play in RuneLite", "Enter", Self::play),
+            ('\u{E70F}', "Rename / manage", "F2", Self::open_manage),
+            ('\u{E72C}', "Re-import session", "", Self::reimport),
+            ('\u{E74D}', "Remove", "Del", Self::remove),
+        ];
         div()
             .id("menu")
             .role(Role::Menu)
-            .w(px(196.))
-            .p(px(4.))
+            .w(px(224.))
+            .p(px(5.))
             .flex()
             .flex_col()
             .rounded(px(10.))
@@ -1578,19 +1641,27 @@ impl Launcher {
                 this.menu = None;
                 cx.notify();
             }))
-            .children(items.into_iter().map(|(label, action)| {
+            .children(items.into_iter().map(|(glyph, label, keys, action)| {
+                let danger = label == "Remove";
                 div()
                     .id(label)
                     .role(Role::MenuItem)
                     .aria_label(label)
+                    .h(px(34.))
                     .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(7.))
                     .text_size(px(13.))
-                    .text_color(c(INK))
+                    .text_color(c(if danger { DANGER } else { INK }))
                     .cursor_pointer()
-                    .hover(|d| d.bg(c(HOVER)))
-                    .child(label)
+                    .when(danger, |d| d.mt(px(5.)))
+                    .hover(move |d| d.bg(c(if danger { DANGER_FILL } else { HOVER })))
+                    .active(|d| d.opacity(0.7))
+                    .child(icon(glyph, 13.).w(px(16.)).opacity(0.85))
+                    .child(div().flex_1().child(label))
+                    .when(!keys.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(c(QUIET)).child(keys)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.menu = None;
                         action(this, window, cx);
@@ -1604,10 +1675,12 @@ impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
         let current = self.current(&matches);
+        let dialog_open = self.dialog.is_some();
+        TAB.set(!dialog_open);
         let sidebar = self.sidebar(&matches, current, cx);
         let stage = self.stage(window, current, cx);
+        TAB.set(true);
         let dialog = self.dialog.clone().map(|d| self.dialog_layer(&d, cx));
-        let dialog_open = dialog.is_some();
         div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key_down(e, window, cx)))
@@ -1629,7 +1702,7 @@ impl Render for Launcher {
                             .max_w(px(560.))
                             .shadow(vec![BoxShadow { color: argb(0x66000000), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
                             .child(div().truncate().text_size(px(12.)).text_color(white()).child(text))
-                            .with_animation(("toast", self.toast_generation), Animation::new(Duration::from_millis(200)), |d, t| d.opacity(t)),
+                            .with_animation(("toast", self.toast_generation), Animation::new(Duration::from_millis(240)).with_easing(ease_out_cubic), move |d, t| d.opacity(t).mt(px(if dialog_open { 8. } else { -8. } * (1. - t)))),
                     ),
                 )
             })
@@ -1644,7 +1717,7 @@ impl Render for Launcher {
                     ),
                 )
             })
-            .when_some(self.menu, |d, position| d.child(deferred(anchored().position(position).child(self.context_menu(cx)))))
+            .when_some(self.menu, |d, position| d.child(deferred(anchored().position(position).child(self.context_menu(cx).with_animation("menu-in", Animation::new(Duration::from_millis(120)).with_easing(ease_out_cubic), |d, t| d.opacity(t))))))
             .children(dialog)
             .child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().bg(transparent_black()).border_0()))
     }
@@ -1700,6 +1773,23 @@ mod flow_tests {
         w.simulate_keystrokes("f2");
         w.read(|l, _| assert!(matches!(l.dialog, Some(Dialog::Manage))));
         w.simulate_keystrokes("escape");
+
+        // Arrows pick a profile without the search box.
+        w.update(|l, window, cx| l.focus.focus(window, cx));
+        w.simulate_keystrokes("down");
+        w.read(|l, cx| assert_eq!(l.current_name(cx).as_deref(), Some("Skiller")));
+        w.simulate_keystrokes("up");
+
+        // Tab stays inside a dialog, and Enter on the focused Close button does not confirm.
+        w.simulate_keystrokes("delete");
+        w.update(|_, window, cx| window.focus_next(cx)); // what Tab does in the real window
+        // The headless window lands on the search box (focus listeners need a real frame); the app steps past it.
+        w.update(|_, window, cx| window.focus_next(cx));
+        w.update(|l, window, cx| assert!(!l.search.focus_handle(cx).is_focused(window) && !l.focus.is_focused(window)));
+        w.simulate_keystrokes("enter");
+        w.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() }); // a focused button clicks on key up
+        w.read(|l, _| assert!(l.dialog.is_none()));
+        assert_eq!(vault::get_profiles(&sb.paths).unwrap().len(), 2);
 
         // Delete asks first, Enter confirms, and the profile leaves the vault.
         w.update(|l, window, cx| l.focus.focus(window, cx));
