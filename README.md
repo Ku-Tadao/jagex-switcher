@@ -30,7 +30,17 @@ You need **Windows x64**, **Jagex Launcher**, and **RuneLite** installed for the
 
 Repeat capture for each character. A blank profile name uses the captured character name. **Add Current** imports an existing RuneLite credential file without starting guided capture.
 
-Saved sessions can expire. If a profile stops working, sign in through Jagex Launcher again and re-import it. The switcher does not store your Jagex password or replace the official sign-in process.
+Saved sessions expire after a while. Before every launch the switcher asks Jagex whether the saved session is still accepted, without starting the game. If it has expired, a captured profile tells you so instead of opening a client that cannot log in: sign in through Jagex Launcher again and re-import it. The switcher never sees or stores your Jagex password.
+
+### Optional: Sign in with Jagex (experimental)
+
+Captured sessions cannot be renewed, because Jagex Launcher only hands RuneLite a session ID. If you want profiles that renew themselves, **Add Account > Sign in with Jagex…** signs in to your Jagex account in a window inside the switcher instead.
+
+1. Read the warning and confirm. A window opens with Jagex's own sign-in page. Enter your login and 2FA there.
+2. The switcher saves one profile per character on that Jagex account.
+3. From then on, **Play** renews an expired session in the background and launches. The status line says when a session was renewed. A Jagex window only appears if Jagex asks you to sign in again.
+
+**This is a grey area.** Capture only copies a session that the official Jagex Launcher created. This option signs in to Jagex directly, the way unofficial launchers such as Bolt do, and keeps an encrypted sign-in token on your PC so it can request new game sessions. Jagex does not officially support third-party sign-ins. Use it at your own risk, or stay with capture.
 
 ## Transfer a profile
 
@@ -50,10 +60,14 @@ The vault lives outside the application and repository:
 %APPDATA%\jagex-account-switcher\
   profiles.json       Profile names, character names, and timestamps
   credentials\        Windows DPAPI-encrypted session files
+  jagex\              Encrypted sign-in tokens, only if you use Sign in with Jagex
+  webview\            Cookies of the Jagex sign-in window, only if you use it
   tools\              Cloudflare Tunnel helper, downloaded on first send
 ```
 
 Credential encryption is tied to your Windows user, so copying the vault to another PC is not a supported transfer method. Profile metadata is not encrypted.
+
+To sign the switcher out of a Jagex account, delete the `jagex` and `webview` folders.
 
 Guided capture temporarily enables RuneLite's credential export. After a successful capture, the app disables it and deletes the live export. Cancelling capture also disables export. Normal **Play** disables capture unless you explicitly keep it enabled in advanced settings.
 

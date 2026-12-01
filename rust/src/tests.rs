@@ -387,3 +387,49 @@ fn paste_pair_info() {
     assert_eq!(parse_pair("https://x12345678.trycloudflare.com 123456789"), (Some("https://x12345678.trycloudflare.com".into()), None));
     assert_eq!(parse_pair("nothing here"), (None, None));
 }
+
+#[test]
+fn classifies_jagex_session_responses() {
+    use crate::jagex::parse_characters;
+    let list = r#"[{"accountId":"123","displayName":"Oak","userHash":"x"}]"#;
+    assert_eq!(parse_characters(200, list).unwrap().unwrap()[0].id, "123");
+    assert_eq!(parse_characters(401, "").unwrap(), None);
+    assert!(parse_characters(503, "").is_err());
+    assert!(parse_characters(200, "not json").is_err());
+}
+
+#[test]
+fn parses_jagex_redirects() {
+    use crate::jagex::{account_of, is_redirect, redirect_params};
+    let q = redirect_params("https://secure.runescape.com/m=weblogin/launcher-redirect?code=a%2Bb&state=s1");
+    assert_eq!((q["code"].as_str(), q["state"].as_str()), ("a+b", "s1"));
+    let j = redirect_params("jagex:code=c1,state=s2,intent=social_auth");
+    assert_eq!((j["code"].as_str(), j["state"].as_str()), ("c1", "s2"));
+    let f = redirect_params("http://localhost/#code=x&id_token=h.p.s&state=s3");
+    assert_eq!((f["id_token"].as_str(), f["state"].as_str()), ("h.p.s", "s3"));
+    assert_eq!(redirect_params("http://localhost/#error=login_required&state=s")["error"], "login_required");
+    assert!(is_redirect("http://localhost/#code=1") && is_redirect("jagex:code=1") && !is_redirect("http://localhost.evil.com/"));
+    assert!(!is_redirect("https://account.jagex.com/oauth2/auth?redirect_uri=http://localhost"));
+    assert_eq!(account_of("JX_SESSION_ID=1
+SWITCHER_JAGEX_ACCOUNT=abc-1
+").as_deref(), Some("abc-1"));
+    assert_eq!(account_of("JX_SESSION_ID=1
+"), None);
+}
+
+/// Live: renews every Jagex account signed in through the switcher. `cargo test live_refresh -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn live_refresh() {
+    let paths = crate::vault::Paths::from_env();
+    let dir = paths.vault_root.join("jagex");
+    let subs: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".dat").map(str::to_string)).collect();
+    assert!(!subs.is_empty(), "no accounts signed in through the switcher yet");
+    for (i, sub) in subs.iter().enumerate() {
+        let started = std::time::Instant::now();
+        let signed = crate::jagex::refresh(&paths, sub).unwrap();
+        let chars = crate::jagex::characters(&signed.session_id).unwrap().expect("new session rejected");
+        let updated = crate::jagex::save_characters(&paths, &signed, false).unwrap();
+        println!("account #{i}: refreshed in {:?}, {} character(s), {} profile(s) updated", started.elapsed(), chars.len(), updated.len());
+    }
+}

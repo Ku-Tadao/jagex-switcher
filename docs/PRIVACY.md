@@ -4,7 +4,7 @@ Jagex Switcher has no analytics system or developer-operated backend. The develo
 
 ## Local storage
 
-The app stores profile names, character names, timestamps, and RuneLite/Jagex session credentials under `%APPDATA%\jagex-account-switcher\`. Credential files are encrypted with Windows DPAPI for the current Windows user. Profile metadata is stored as unencrypted JSON. The app does not ask for or store your Jagex password.
+The app stores profile names, character names, timestamps, and RuneLite/Jagex session credentials under `%APPDATA%\jagex-account-switcher\`. Credential files are encrypted with Windows DPAPI for the current Windows user. Profile metadata is stored as unencrypted JSON. The app does not ask for or store your Jagex password. If you use **Sign in with Jagex**, you type your password into Jagex's own page in a WebView2 window; the app keeps the resulting Jagex refresh token (DPAPI-encrypted, `jagex\<account>.dat`) so it can renew game sessions, and the window's cookies in `webview\`. Removing those two folders signs the app out.
 
 Guided capture temporarily enables RuneLite's credential export to `%USERPROFILE%\.runelite\credentials.properties`. After a successful capture, the app disables export and deletes that live file. Cancelling capture disables export. Advanced settings can explicitly keep capture enabled during play.
 
