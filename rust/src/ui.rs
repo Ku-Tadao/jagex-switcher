@@ -1,6 +1,6 @@
 //! Main window: sidebar, artwork stage, toast, busy bar and dialogs.
 
-use crate::{pair, runelite};
+use crate::{jagex, pair, runelite};
 use crate::vault::{self, CredentialStatus, Paths, ProfileInfo};
 use chrono::{DateTime, Local};
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarMode};
@@ -486,11 +486,11 @@ impl Launcher {
                 if !keep && runelite::is_capture_enabled(paths)? {
                     runelite::set_capture_enabled(paths, false)?;
                 }
-                runelite::play(paths, &name)?;
-                Ok(name)
+                let note = runelite::play(paths, &name)?;
+                Ok((name, note))
             },
-            |this, name, _, _| {
-                let message = format!("Launched '{name}' in RuneLite.");
+            |this, (name, note), _, _| {
+                let message = format!("Launched '{name}' in RuneLite{note}.");
                 this.selected = Some(name);
                 message
             },
@@ -961,6 +961,23 @@ impl Launcher {
         }
     }
 
+    fn jagex_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status("Sign in to Jagex in the window that opened.", cx);
+        self.run(
+            window,
+            cx,
+            |paths| {
+                let signed = jagex::sign_in(paths)?;
+                jagex::save_characters(paths, &signed, true)
+            },
+            |this, names, _, _| {
+                this.dialog = None;
+                this.selected = names.first().cloned();
+                if names.is_empty() { "Signed in, but this Jagex account has no characters yet.".into() } else { format!("Saved {}. Sessions renew automatically on Play.", names.join(", ")) }
+            },
+        );
+    }
+
     fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = text(&self.profile_name, cx);
         self.confirm_overwrite(name, window, cx, |this, name, window, cx| this.begin_capture(name, window, cx));
@@ -1302,6 +1319,18 @@ impl Launcher {
                 .child(button("add-current", "Add Current").on_click(cx.listener(|this, _, window, cx| {
                     let name = text(&this.profile_name, cx);
                     this.import(name, window, cx)
+                })))
+                .child(divider())
+                .child(note("Experimental: sign in here instead, so sessions renew on Play. Not an official Jagex method."))
+                .child(button("jagex-sign-in", "Sign in with Jagex\u{2026}").on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm(
+                        "Sign in with Jagex?",
+                        "The other options only copy a session that Jagex Launcher already created. This one signs in to Jagex directly, the way unofficial launchers do, and keeps an encrypted sign-in token on this PC to renew sessions. Jagex does not officially support this, so it is a grey area. Use it at your own risk.".into(),
+                        "I understand, sign in",
+                        |this, window, cx| this.jagex_sign_in(window, cx),
+                        window,
+                        cx,
+                    )
                 }))),
             Dialog::Capture => {
                 let stage = self.capture.as_ref().map_or(0, |c| c.stage);
@@ -1508,6 +1537,7 @@ impl Launcher {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(6.))

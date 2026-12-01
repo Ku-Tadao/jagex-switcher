@@ -1,5 +1,6 @@
 //! RuneLite settings (the credential capture flag), launching RuneLite / Jagex Launcher, and process checks.
 
+use crate::jagex;
 use crate::vault::{self, Paths, Result};
 use serde_json::{Map, Value};
 use std::fs;
@@ -82,26 +83,53 @@ pub fn complete_add_account(paths: &Paths, profile_name: &str) -> Result<String>
     Ok(name)
 }
 
-pub fn play(paths: &Paths, name: &str) -> Result<()> {
+pub fn play(paths: &Paths, name: &str) -> Result<String> {
     vault::assert_profile_name(name)?;
-    let mut profiles = vault::read_profiles(paths)?;
-    let Some(meta) = profiles.get_mut(name) else {
+    if !vault::read_profiles(paths)?.contains(name) {
         return Err(format!("Unknown profile '{name}'."));
-    };
+    }
     let cred_path = paths.cred_path(name);
     if !cred_path.exists() {
         return Err(format!("Vault credentials missing for '{name}'. Re-import after logging in."));
     }
-    let env = vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
+    let text = vault::read_vault_credentials(&cred_path)?;
+    let mut env = vault::parse_jx(&text)?;
     if !paths.runelite_exe.exists() {
         return Err(format!("RuneLite not found at {}. Install from https://runelite.net", paths.runelite_exe.display()));
+    }
+    let mut note = String::new();
+    if let Some(problem) = session_problem(&env) {
+        // Profiles signed in through the switcher renew themselves; imported ones need a new import.
+        let Some(sub) = jagex::account_of(&text).filter(|s| jagex::has_account(paths, s)) else {
+            return Err(format!("'{name}': {problem} Sign in with Jagex again or re-import this profile."));
+        };
+        let signed = jagex::refresh(paths, &sub).map_err(|e| format!("'{name}': {problem} {e}"))?;
+        jagex::save_characters(paths, &signed, false)?;
+        env = vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
+        if !signed.characters.iter().any(|c| c.id == env["JX_CHARACTER_ID"]) {
+            return Err(format!("'{name}': This character is no longer on the Jagex account."));
+        }
+        note = " (Jagex session renewed)".into();
     }
     std::process::Command::new(&paths.runelite_exe)
         .envs(&env)
         .spawn()
         .map_err(|e| format!("Could not start RuneLite: {e}"))?;
-    meta.last_played_at = Some(vault::now_iso());
-    vault::save_profiles(paths, &profiles)
+    let mut profiles = vault::read_profiles(paths)?;
+    if let Some(meta) = profiles.get_mut(name) {
+        meta.last_played_at = Some(vault::now_iso());
+    }
+    vault::save_profiles(paths, &profiles)?;
+    Ok(note)
+}
+
+/// Why the saved session can't log in, or None when it can (or Jagex couldn't be reached: don't block offline play).
+fn session_problem(env: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    match jagex::characters(&env["JX_SESSION_ID"]) {
+        Ok(None) => Some("The saved Jagex session has expired.".into()),
+        Ok(Some(list)) if !list.iter().any(|c| c.id == env["JX_CHARACTER_ID"]) => Some("This character is no longer on the saved Jagex account.".into()),
+        _ => None,
+    }
 }
 
 /// ShellExecute rather than CreateProcess: the Jagex Launcher may ask for elevation.

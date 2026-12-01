@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod jagex;
 mod pair;
 mod runelite;
 mod ui;
@@ -9,7 +10,11 @@ mod vault;
 mod tests;
 
 fn main() {
-    if std::env::args().any(|a| a == "--self-check") {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).is_some_and(|a| a == "--jagex-auth") {
+        jagex::run_auth_window(&args[2..]);
+    }
+    if args.iter().any(|a| a == "--self-check") {
         match self_check() {
             Ok(()) => println!("Self-check passed."),
             Err(e) => {
