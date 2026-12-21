@@ -8,6 +8,7 @@ use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -291,6 +292,8 @@ pub struct Launcher {
     pair_url: Entity<InputState>,
     pair_code: Entity<InputState>,
     receive_name: Entity<InputState>,
+    /// Result of the startup session check, by profile name. Missing: not checked yet.
+    sessions: HashMap<String, runelite::Session>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -377,6 +380,7 @@ impl Launcher {
             pair_url,
             pair_code,
             receive_name,
+            sessions: HashMap::new(),
             _subscriptions: subscriptions,
         };
         PALETTE.set(([0; 15], false)); // no palette yet, so the first apply always runs
@@ -385,7 +389,34 @@ impl Launcher {
         this.reload(None, cx);
         // Open on the most recently played profile so Enter resumes the last session.
         this.selected = this.profiles.iter().filter_map(|p| Some((parse_time(&p.last_played_at)?, &p.name))).max().map(|(_, n)| n.clone());
+        if !cfg!(test) {
+            this.check_sessions(cx);
+        }
         this
+    }
+
+    /// Runs the session priority list for every profile in the background, so expired ones renew before Play
+    /// and the rest show as expired. Never opens a Jagex window; Play does that if Jagex asks.
+    fn check_sessions(&mut self, cx: &mut Context<Self>) {
+        let names: Vec<String> = self.profiles.iter().filter(|p| p.status == CredentialStatus::Ready).map(|p| p.name.clone()).collect();
+        let paths = self.paths.clone();
+        cx.spawn(async move |this, cx| {
+            for name in names {
+                let paths = paths.clone();
+                let key = name.clone();
+                let Ok(session) = cx.background_executor().spawn(async move { runelite::ensure_session(&paths, &name, false) }).await else { continue };
+                let _ = this.update(cx, |this, cx| {
+                    this.sessions.insert(key, session);
+                    this.reload(None, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn session_expired(&self, name: &str) -> bool {
+        matches!(self.sessions.get(name), Some(runelite::Session::Expired(_)))
     }
 
     fn reload(&mut self, select: Option<String>, cx: &mut Context<Self>) {
@@ -491,6 +522,7 @@ impl Launcher {
             },
             |this, (name, note), _, _| {
                 let message = format!("Launched '{name}' in RuneLite{note}.");
+                this.sessions.insert(name.clone(), runelite::Session::Valid);
                 this.selected = Some(name);
                 message
             },
@@ -561,9 +593,10 @@ impl Launcher {
                         // High contrast puts every line of the selected row in highlight text.
                         let tone = move |slot| c(if selected && high_contrast() { SELECTED_INK } else { slot });
                         let ready = p.status == CredentialStatus::Ready;
+                        let expired = ready && self.session_expired(&p.name);
                         let tile = avatar(&p.name);
                         let (name, menu_name) = (p.name.clone(), p.name.clone());
-                        let subtitle = if !ready { p.status.label().to_string() } else if p.display_name.trim().is_empty() { "Ready to play".into() } else { p.display_name.clone() };
+                        let subtitle = if !ready { p.status.label().to_string() } else if expired { "Session expired".into() } else if p.display_name.trim().is_empty() { "Ready to play".into() } else { p.display_name.clone() };
                         div()
                             .id(("profile", i))
                             .role(Role::ListBoxOption)
@@ -609,7 +642,7 @@ impl Launcher {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(white())
                                     .child(p.name.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string()))
-                                    .child(dot(11., c(if ready { READY } else { DANGER })).absolute().right(px(-3.)).bottom(px(-3.)).border_2().border_color(c(PANEL))),
+                                    .child(dot(11., c(if ready && !expired { READY } else { DANGER })).absolute().right(px(-3.)).bottom(px(-3.)).border_2().border_color(c(PANEL))),
                             )
                             .child(
                                 div()
@@ -619,7 +652,7 @@ impl Launcher {
                                     .flex_col()
                                     .gap(px(3.))
                                     .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(tone(INK)).child(p.name.clone()))
-                                    .child(div().truncate().text_size(px(12.)).text_color(tone(if ready { QUIET } else { DANGER })).child(subtitle)),
+                                    .child(div().truncate().text_size(px(12.)).text_color(tone(if ready && !expired { QUIET } else { DANGER })).child(subtitle)),
                             )
                             .children(parse_time(&p.last_played_at).map(|t| div().flex_none().text_size(px(11.)).text_color(tone(QUIET)).opacity(0.8).child(ago(t))))
                     })),
@@ -672,6 +705,7 @@ impl Launcher {
 
         let content = if let Some(p) = current {
             let ready = p.status == CredentialStatus::Ready;
+            let expired = ready && self.session_expired(&p.name);
             let played = parse_time(&p.last_played_at).map_or("Not played yet".into(), ago);
             let saved = parse_time(&p.imported_at).map_or("Unknown".into(), |t| t.format("%d %b %Y").to_string());
             let detail = |label, value: String| div().flex().flex_col().gap(px(6.)).child(eyebrow(label)).child(div().max_w(px(220.)).truncate().text_size(px(13.)).text_color(white()).child(value));
@@ -681,8 +715,14 @@ impl Launcher {
                 .items_start()
                 .child(
                     status()
-                        .child(dot(8., rgb(if ready { 0x86D6A0 } else { 0xFF8F86 })))
-                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if ready { "Ready to launch" } else { p.status.label() })),
+                        .child(dot(8., rgb(if ready && !expired { 0x86D6A0 } else { 0xFF8F86 })))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).child(if expired {
+                            "Session expired"
+                        } else if ready {
+                            "Ready to launch"
+                        } else {
+                            p.status.label()
+                        })),
                 )
                 .child(div().w_full().mt(px(14.)).font_family(DISPLAY_FONT).text_size(px(32.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).truncate().child(character(p).to_string()))
                 .child(div().flex().gap(px(32.)).mt(px(14.)).ml(px(2.)).child(detail("Profile", p.name.clone())).child(detail("Last played", played)).child(detail("Saved", saved)))
@@ -943,8 +983,9 @@ impl Launcher {
             this.run(
                 window,
                 cx,
-                move |paths| vault::import(paths, &name),
+                move |paths| runelite::import(paths, &name),
                 |this, saved, window, cx| {
+                    this.sessions.remove(&saved);
                     set(&this.profile_name, "", window, cx);
                     this.dialog = None;
                     let message = format!("Saved '{saved}'. Ready to play.");
@@ -973,6 +1014,9 @@ impl Launcher {
             |this, names, _, _| {
                 this.dialog = None;
                 this.selected = names.first().cloned();
+                for name in &names {
+                    this.sessions.insert(name.clone(), runelite::Session::Valid);
+                }
                 if names.is_empty() { "Signed in, but this Jagex account has no characters yet.".into() } else { format!("Saved {}. Sessions renew automatically on Play.", names.join(", ")) }
             },
         );
@@ -1321,7 +1365,7 @@ impl Launcher {
                     this.import(name, window, cx)
                 })))
                 .child(divider())
-                .child(note("Experimental: sign in here instead, so sessions renew on Play. Not an official Jagex method."))
+                .child(note("Experimental: sign in here instead, so sessions renew automatically. Not an official Jagex method."))
                 .child(button("jagex-sign-in", "Sign in with Jagex\u{2026}").on_click(cx.listener(|this, _, window, cx| {
                     this.confirm(
                         "Sign in with Jagex?",
@@ -1580,7 +1624,7 @@ impl Launcher {
                         .border_color(c(DANGER))
                         .text_color(c(DANGER))
                         .child(icon('\u{E783}', 14.).mt(px(2.)))
-                        .child(div().flex_1().text_size(px(13.)).line_height(px(20.)).child(error)),
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).child(error)),
                 )
             })
             // The gutter keeps the scrollbar clear of the content without narrowing it.

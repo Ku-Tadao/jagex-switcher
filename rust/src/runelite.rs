@@ -73,14 +73,43 @@ pub fn begin_add_account(paths: &Paths) -> Result<()> {
     start_jagex_launcher(paths)
 }
 
+/// Add Current and Re-import: saves RuneLite's login unless Jagex already rejects it. Offline, it is saved unchecked.
+pub fn import(paths: &Paths, profile_name: &str) -> Result<String> {
+    if let Some(problem) = vault::read_text(&paths.live_creds).ok().and_then(|t| vault::parse_jx(&t).ok()).and_then(|env| session_problem(&env)) {
+        return Err(format!("RuneLite's saved login can't be used. {problem} Start the character from Jagex Launcher again, then add it."));
+    }
+    vault::import(paths, profile_name)
+}
+
 /// Imports the captured login, turns capture off, and deletes the live plaintext file.
 pub fn complete_add_account(paths: &Paths, profile_name: &str) -> Result<String> {
-    let name = vault::import(paths, profile_name)?;
+    let name = import(paths, profile_name)?;
     set_capture_enabled(paths, false)?;
     if paths.live_creds.exists() {
         fs::remove_file(&paths.live_creds).map_err(|e| format!("Could not delete {}: {e}", paths.live_creds.display()))?;
     }
     Ok(name)
+}
+
+/// What the priority list found for a profile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Session {
+    /// Jagex accepts the saved session, or could not be reached.
+    Valid,
+    Renewed,
+    Expired(String),
+}
+
+/// The priority list: the saved session if Jagex still accepts it, else a new one from a Jagex sign-in that has the
+/// character, else expired. `interactive` lets Jagex show its window when it wants the user (Play, not the startup check).
+pub fn ensure_session(paths: &Paths, name: &str, interactive: bool) -> Result<Session> {
+    let env = vault::parse_jx(&vault::read_vault_credentials(&paths.cred_path(name))?)?;
+    let Some(problem) = session_problem(&env) else { return Ok(Session::Valid) };
+    Ok(match jagex::renew_character(paths, &env["JX_CHARACTER_ID"], interactive) {
+        Ok(true) => Session::Renewed,
+        Ok(false) => Session::Expired(format!("{problem} Sign in with Jagex, or capture this character again.")),
+        Err(e) => Session::Expired(format!("{problem} {e}")),
+    })
 }
 
 pub fn play(paths: &Paths, name: &str) -> Result<String> {
@@ -92,25 +121,16 @@ pub fn play(paths: &Paths, name: &str) -> Result<String> {
     if !cred_path.exists() {
         return Err(format!("Vault credentials missing for '{name}'. Re-import after logging in."));
     }
-    let text = vault::read_vault_credentials(&cred_path)?;
-    let mut env = vault::parse_jx(&text)?;
+    vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
     if !paths.runelite_exe.exists() {
         return Err(format!("RuneLite not found at {}. Install from https://runelite.net", paths.runelite_exe.display()));
     }
-    let mut note = String::new();
-    if let Some(problem) = session_problem(&env) {
-        // Profiles signed in through the switcher renew themselves; imported ones need a new import.
-        let Some(sub) = jagex::account_of(&text).filter(|s| jagex::has_account(paths, s)) else {
-            return Err(format!("'{name}': {problem} Sign in with Jagex again or re-import this profile."));
-        };
-        let signed = jagex::refresh(paths, &sub).map_err(|e| format!("'{name}': {problem} {e}"))?;
-        jagex::save_characters(paths, &signed, false)?;
-        env = vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
-        if !signed.characters.iter().any(|c| c.id == env["JX_CHARACTER_ID"]) {
-            return Err(format!("'{name}': This character is no longer on the Jagex account."));
-        }
-        note = " (Jagex session renewed)".into();
-    }
+    let note = match ensure_session(paths, name, true)? {
+        Session::Valid => "",
+        Session::Renewed => " (Jagex session renewed)",
+        Session::Expired(problem) => return Err(format!("'{name}': {problem}")),
+    };
+    let env = vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
     std::process::Command::new(&paths.runelite_exe)
         .envs(&env)
         .spawn()
@@ -120,11 +140,14 @@ pub fn play(paths: &Paths, name: &str) -> Result<String> {
         meta.last_played_at = Some(vault::now_iso());
     }
     vault::save_profiles(paths, &profiles)?;
-    Ok(note)
+    Ok(note.into())
 }
 
 /// Why the saved session can't log in, or None when it can (or Jagex couldn't be reached: don't block offline play).
 fn session_problem(env: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if cfg!(test) {
+        return None; // unit tests stay offline; the live tests call Jagex directly
+    }
     match jagex::characters(&env["JX_SESSION_ID"]) {
         Ok(None) => Some("The saved Jagex session has expired.".into()),
         Ok(Some(list)) if !list.iter().any(|c| c.id == env["JX_CHARACTER_ID"]) => Some("This character is no longer on the saved Jagex account.".into()),
