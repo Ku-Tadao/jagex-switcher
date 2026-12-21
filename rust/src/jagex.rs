@@ -21,8 +21,6 @@ const GAME_CLIENT: &str = "1fddee4e-b100-4f4e-b2b0-097f9088f9d2";
 const GAME_REDIRECT: &str = "http://localhost";
 const SESSIONS_URL: &str = "https://auth.jagex.com/game-session/v1/sessions";
 const ACCOUNTS_URL: &str = "https://auth.jagex.com/game-session/v1/accounts";
-/// Line in a profile's encrypted credential file linking it to a stored Jagex account. Not JX_, so RuneLite never sees it.
-pub const ACCOUNT_LINE: &str = "SWITCHER_JAGEX_ACCOUNT=";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Character {
@@ -31,7 +29,6 @@ pub struct Character {
 }
 
 pub struct SignedIn {
-    pub sub: String,
     pub session_id: String,
     pub characters: Vec<Character>,
 }
@@ -124,22 +121,30 @@ fn token_path(paths: &Paths, sub: &str) -> Result<std::path::PathBuf> {
     Ok(paths.vault_root.join("jagex").join(format!("{sub}.dat")))
 }
 
-fn save_refresh_token(paths: &Paths, sub: &str, refresh_token: &str) -> Result<()> {
-    let path = token_path(paths, sub)?;
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("Could not create the vault folder: {e}"))?;
-    vault::write_vault_credentials(&path, refresh_token)
+/// A stored sign-in: its refresh token, and the character IDs on the account (empty until first learned).
+#[derive(Default)]
+struct Account {
+    token: String,
+    characters: Vec<String>,
 }
 
-fn load_refresh_token(paths: &Paths, sub: &str) -> Result<Option<String>> {
+fn save_account(paths: &Paths, sub: &str, account: &Account) -> Result<()> {
+    let path = token_path(paths, sub)?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("Could not create the vault folder: {e}"))?;
+    vault::write_vault_credentials(&path, &format!("{}\ncharacters={}", account.token, account.characters.join(",")))
+}
+
+/// Files from before the character list hold only the token.
+fn load_account(paths: &Paths, sub: &str) -> Result<Option<Account>> {
     let path = token_path(paths, sub)?;
     if !path.exists() {
         return Ok(None);
     }
-    vault::read_vault_credentials(&path).map(|t| Some(t.trim().to_string()))
-}
-
-pub fn has_account(paths: &Paths, sub: &str) -> bool {
-    token_path(paths, sub).is_ok_and(|p| p.exists())
+    let text = vault::read_vault_credentials(&path)?;
+    let mut lines = text.lines();
+    let token = lines.next().unwrap_or_default().trim().to_string();
+    let characters = lines.find_map(|l| l.strip_prefix("characters=")).map_or(vec![], |ids| ids.split(',').filter(|id| !id.is_empty()).map(str::to_string).collect());
+    Ok(Some(Account { token, characters }))
 }
 
 pub fn forget_account(paths: &Paths, sub: &str) {
@@ -290,17 +295,24 @@ fn game_id_token(paths: &Paths, launcher_id_token: &str, window: Window) -> Resu
     Ok(token.clone())
 }
 
-fn finish(paths: &Paths, tokens: LauncherTokens, window: Window) -> Result<SignedIn> {
+/// `interactive`: may show a Jagex window when Jagex wants the user. The startup check passes false.
+fn finish(paths: &Paths, tokens: LauncherTokens, window: Window, interactive: bool) -> Result<SignedIn> {
+    let mut account = load_account(paths, &tokens.sub)?.unwrap_or_default();
+    // Jagex replaces the refresh token on every use: store the new one before anything else can fail.
     if !tokens.refresh_token.is_empty() {
-        save_refresh_token(paths, &tokens.sub, &tokens.refresh_token)?;
+        account.token = tokens.refresh_token.clone();
+        save_account(paths, &tokens.sub, &account)?;
     }
     let game_token = match game_id_token(paths, &tokens.id_token, window) {
-        Err(e) if e == "needs-user" => game_id_token(paths, &tokens.id_token, Window::Visible)?,
+        Err(e) if e == "needs-user" && interactive => game_id_token(paths, &tokens.id_token, Window::Visible)?,
+        Err(e) if e == "needs-user" => return Err("Jagex wants you to confirm the sign-in. Press Play.".into()),
         other => other?,
     };
     let session_id = create_session(&game_token)?;
     let characters = characters(&session_id)?.ok_or("Jagex rejected the new session.")?;
-    Ok(SignedIn { sub: tokens.sub, session_id, characters })
+    account.characters = characters.iter().map(|c| c.id.clone()).collect();
+    save_account(paths, &tokens.sub, &account)?;
+    Ok(SignedIn { session_id, characters })
 }
 
 /// Full interactive sign-in. The user types their password into Jagex's own page; we never see it.
@@ -337,60 +349,84 @@ pub fn sign_in(paths: &Paths) -> Result<SignedIn> {
     ])
     .map_err(|(_, e)| e)?;
     // Right after a visible sign-in the cookies are fresh, so try silently first.
-    finish(paths, tokens, Window::Hidden)
+    finish(paths, tokens, Window::Hidden, true)
 }
 
-/// New game session from the stored refresh token. Opens a window only if Jagex insists.
-pub fn refresh(paths: &Paths, sub: &str) -> Result<SignedIn> {
-    let refresh_token = load_refresh_token(paths, sub)?.ok_or("No saved Jagex sign-in for this account. Sign in again.")?;
-    let tokens = match token_request(&[("grant_type", "refresh_token"), ("client_id", LAUNCHER_CLIENT), ("refresh_token", &refresh_token)]) {
+/// New game session from the stored refresh token.
+fn refresh(paths: &Paths, sub: &str, interactive: bool) -> Result<SignedIn> {
+    let account = load_account(paths, sub)?.ok_or("No saved Jagex sign-in for this account. Sign in again.")?;
+    let tokens = match token_request(&[("grant_type", "refresh_token"), ("client_id", LAUNCHER_CLIENT), ("refresh_token", &account.token)]) {
         Ok(t) => t,
         Err((400 | 401, _)) => {
             forget_account(paths, sub);
-            return Err("The saved Jagex sign-in has expired. Sign in again.".into());
+            return Err("The saved Jagex sign-in has expired. Sign in with Jagex again.".into());
         }
         Err((_, e)) => return Err(e),
     };
     if tokens.sub != sub {
         return Err("Jagex returned a different account.".into());
     }
-    finish(paths, tokens, Window::Hidden)
+    finish(paths, tokens, Window::Hidden, interactive)
 }
 
-/// Writes the new session into each character's profile. `create` adds profiles for characters that have none.
-pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    for c in &signed.characters {
-        let name = match find_profile(paths, &signed.sub, &c.id)? {
-            Some(n) => n,
-            None if create => vault::resolve_profile_name(paths, &c.display_name)?,
-            None => continue,
-        };
-        let text = format!(
-            "JX_DISPLAY_NAME={}\nJX_SESSION_ID={}\nJX_CHARACTER_ID={}\nJX_ACCESS_TOKEN=\nJX_REFRESH_TOKEN=\n{ACCOUNT_LINE}{}\n",
-            if c.display_name.is_empty() { &name } else { &c.display_name },
-            signed.session_id,
-            c.id,
-            signed.sub
-        );
-        vault::save_profile_credentials(paths, &name, &text)?;
-        names.push(name);
-    }
-    Ok(names)
+/// Jagex accounts signed in through the switcher.
+fn accounts(paths: &Paths) -> Vec<String> {
+    let dir = paths.vault_root.join("jagex");
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".dat").map(str::to_string)).collect()
 }
 
-fn find_profile(paths: &Paths, sub: &str, character_id: &str) -> Result<Option<String>> {
-    for (name, _) in vault::read_profiles(paths)?.sorted() {
-        let Ok(text) = vault::read_vault_credentials(&paths.cred_path(name)) else { continue };
-        if account_of(&text).as_deref() == Some(sub) && vault::parse_jx(&text).is_ok_and(|e| e["JX_CHARACTER_ID"] == character_id) {
-            return Ok(Some(name.clone()));
+/// A new session for `character` from a stored sign-in that has it; it lands in every profile of every character on
+/// that account. `Ok(false)`: no stored sign-in has this character.
+pub fn renew_character(paths: &Paths, character: &str, interactive: bool) -> Result<bool> {
+    // Jagex replaces the refresh token on use, so two renewals at once would race for it.
+    static RENEWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = RENEWING.lock().unwrap_or_else(|e| e.into_inner());
+    // Sign-ins known to have the character first, then ones whose characters are not known yet.
+    let mut candidates: Vec<(bool, String)> = accounts(paths)
+        .into_iter()
+        .filter_map(|sub| {
+            let account = load_account(paths, &sub).ok()??;
+            let known = account.characters.iter().any(|c| c == character);
+            (known || account.characters.is_empty()).then_some((!known, sub))
+        })
+        .collect();
+    candidates.sort();
+    let mut failure = None;
+    for (_, sub) in candidates {
+        match refresh(paths, &sub, interactive) {
+            Ok(signed) if signed.characters.iter().any(|c| c.id == character) => {
+                save_characters(paths, &signed, false)?;
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(e) => failure = Some(e),
         }
     }
-    Ok(None)
+    failure.map_or(Ok(false), Err)
 }
 
-pub fn account_of(credentials: &str) -> Option<String> {
-    credentials.lines().find_map(|l| l.strip_prefix(ACCOUNT_LINE)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+/// Writes the session into every profile of each character on the account, however the profile was added.
+/// `create` adds a profile for a character that has none.
+pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result<Vec<String>> {
+    let existing: Vec<(String, String)> = vault::read_profiles(paths)?
+        .sorted()
+        .into_iter()
+        .filter_map(|(name, _)| Some((name.clone(), vault::parse_jx(&vault::read_vault_credentials(&paths.cred_path(name)).ok()?).ok()?.remove("JX_CHARACTER_ID")?)))
+        .collect();
+    let mut names = Vec::new();
+    for c in &signed.characters {
+        let mut targets: Vec<String> = existing.iter().filter(|(_, id)| *id == c.id).map(|(name, _)| name.clone()).collect();
+        if targets.is_empty() && create {
+            targets.push(vault::resolve_profile_name(paths, &c.display_name)?);
+        }
+        for name in targets {
+            let display = if c.display_name.is_empty() { &name } else { &c.display_name };
+            let text = format!("JX_DISPLAY_NAME={display}\nJX_SESSION_ID={}\nJX_CHARACTER_ID={}\nJX_ACCESS_TOKEN=\nJX_REFRESH_TOKEN=\n", signed.session_id, c.id);
+            vault::save_profile_credentials(paths, &name, &text)?;
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 // ---- helper process ----

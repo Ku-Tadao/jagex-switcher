@@ -30,7 +30,13 @@ You need **Windows x64**, **Jagex Launcher**, and **RuneLite** installed for the
 
 Repeat capture for each character. A blank profile name uses the captured character name. **Add Current** imports an existing RuneLite credential file without starting guided capture.
 
-Saved sessions expire after a while. Before every launch the switcher asks Jagex whether the saved session is still accepted, without starting the game. If it has expired, a captured profile tells you so instead of opening a client that cannot log in: sign in through Jagex Launcher again and re-import it. The switcher never sees or stores your Jagex password.
+Saved sessions expire after a while. The switcher picks a working session for each character in this order:
+
+1. The profile's saved session, if Jagex still accepts it.
+2. A new session from a **Sign in with Jagex** sign-in that has this character (see below). This works for every profile of that character, however you added it.
+3. Otherwise the profile shows **Session expired**: sign in through Jagex Launcher and capture the character again.
+
+This check runs in the background when the app opens and again when you press **Play**, without starting the game. **Add Current** and **Re-import** refuse a RuneLite login that Jagex has already rejected. The switcher never sees or stores your Jagex password.
 
 ### Optional: Sign in with Jagex (experimental)
 
@@ -38,7 +44,7 @@ Captured sessions cannot be renewed, because Jagex Launcher only hands RuneLite 
 
 1. Read the warning and confirm. A window opens with Jagex's own sign-in page. Enter your login and 2FA there.
 2. The switcher saves one profile per character on that Jagex account.
-3. From then on, **Play** renews an expired session in the background and launches. The status line says when a session was renewed. A Jagex window only appears if Jagex asks you to sign in again.
+3. From then on, expired sessions for those characters renew by themselves when the app opens or when you press **Play**. A Jagex window only appears, after you press **Play**, if Jagex asks you to confirm the sign-in.
 
 **This is a grey area.** Capture only copies a session that the official Jagex Launcher created. This option signs in to Jagex directly, the way unofficial launchers such as Bolt do, and keeps an encrypted sign-in token on your PC so it can request new game sessions. Jagex does not officially support third-party sign-ins. Use it at your own risk, or stay with capture.
 

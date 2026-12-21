@@ -400,7 +400,7 @@ fn classifies_jagex_session_responses() {
 
 #[test]
 fn parses_jagex_redirects() {
-    use crate::jagex::{account_of, is_redirect, redirect_params};
+    use crate::jagex::{is_redirect, redirect_params};
     let q = redirect_params("https://secure.runescape.com/m=weblogin/launcher-redirect?code=a%2Bb&state=s1");
     assert_eq!((q["code"].as_str(), q["state"].as_str()), ("a+b", "s1"));
     let j = redirect_params("jagex:code=c1,state=s2,intent=social_auth");
@@ -410,26 +410,26 @@ fn parses_jagex_redirects() {
     assert_eq!(redirect_params("http://localhost/#error=login_required&state=s")["error"], "login_required");
     assert!(is_redirect("http://localhost/#code=1") && is_redirect("jagex:code=1") && !is_redirect("http://localhost.evil.com/"));
     assert!(!is_redirect("https://account.jagex.com/oauth2/auth?redirect_uri=http://localhost"));
-    assert_eq!(account_of("JX_SESSION_ID=1
-SWITCHER_JAGEX_ACCOUNT=abc-1
-").as_deref(), Some("abc-1"));
-    assert_eq!(account_of("JX_SESSION_ID=1
-"), None);
 }
 
-/// Live: renews every Jagex account signed in through the switcher. `cargo test live_refresh -- --ignored --nocapture`
+/// Live: renews every saved profile through the stored Jagex sign-ins. `cargo test live_refresh -- --ignored --nocapture`
 #[test]
 #[ignore]
 fn live_refresh() {
     let paths = crate::vault::Paths::from_env();
-    let dir = paths.vault_root.join("jagex");
-    let subs: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".dat").map(str::to_string)).collect();
-    assert!(!subs.is_empty(), "no accounts signed in through the switcher yet");
-    for (i, sub) in subs.iter().enumerate() {
+    // The priority list on every saved profile, as Play runs it, then proof the session in the file works.
+    let names: Vec<String> = crate::vault::read_profiles(&paths).unwrap().sorted().into_iter().map(|(n, _)| n.clone()).collect();
+    for name in names {
         let started = std::time::Instant::now();
-        let signed = crate::jagex::refresh(&paths, sub).unwrap();
-        let chars = crate::jagex::characters(&signed.session_id).unwrap().expect("new session rejected");
-        let updated = crate::jagex::save_characters(&paths, &signed, false).unwrap();
-        println!("account #{i}: refreshed in {:?}, {} character(s), {} profile(s) updated", started.elapsed(), chars.len(), updated.len());
+        let env = crate::vault::parse_jx(&crate::vault::read_vault_credentials(&paths.cred_path(&name)).unwrap()).unwrap();
+        let valid_before = crate::jagex::characters(&env["JX_SESSION_ID"]).unwrap().is_some();
+        let renewed = crate::jagex::renew_character(&paths, &env["JX_CHARACTER_ID"], true).unwrap();
+        let env = crate::vault::parse_jx(&crate::vault::read_vault_credentials(&paths.cred_path(&name)).unwrap()).unwrap();
+        let chars = crate::jagex::characters(&env["JX_SESSION_ID"]).unwrap();
+        println!(
+            "{name}: valid before={valid_before}, renewed={renewed} in {:?}, valid after={}",
+            started.elapsed(),
+            chars.is_some_and(|c| c.iter().any(|c| c.id == env["JX_CHARACTER_ID"]))
+        );
     }
 }
