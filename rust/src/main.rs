@@ -51,7 +51,7 @@ fn self_check() -> vault::Result<()> {
     let env = vault::parse_jx(
         "JX_DISPLAY_NAME=SelfCheck\nJX_SESSION_ID=session\nJX_CHARACTER_ID=character\nJX_ACCESS_TOKEN=abc=123\nJX_REFRESH_TOKEN=refresh\nNOT_JX=ignored\nJX_EMPTY=\n# comment",
     )?;
-    if env.len() != 6 || env["JX_DISPLAY_NAME"] != "SelfCheck" || env["JX_ACCESS_TOKEN"] != "abc=123" || env["JX_EMPTY"] != "" {
+    if env.len() != 6 || env["JX_DISPLAY_NAME"] != "SelfCheck" || env["JX_ACCESS_TOKEN"] != "abc=123" || !env["JX_EMPTY"].is_empty() {
         return Err("JX environment parse self-check failed.".into());
     }
     let code = pair::create_code();
