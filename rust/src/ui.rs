@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static LANDSCAPE: &[u8] = include_bytes!("../assets/landscape.png");
+/// The app icon at twice its size in the sidebar, so it stays sharp on scaled displays.
+static MARK: &[u8] = include_bytes!("../assets/mark.png");
 const LANDSCAPE_SIZE: (f32, f32) = (1536., 1024.);
 const SIDEBAR: f32 = 312.;
 
@@ -287,6 +289,7 @@ pub struct Launcher {
     shown: Option<(usize, String)>,
     search: Entity<InputState>,
     image: Arc<Image>,
+    mark: Arc<Image>,
     capture_on: bool,
     busy: bool,
     toast: Option<SharedString>,
@@ -362,6 +365,7 @@ impl Launcher {
             shown: None,
             search,
             image: Arc::new(Image::from_bytes(ImageFormat::Png, LANDSCAPE.to_vec())),
+            mark: Arc::new(Image::from_bytes(ImageFormat::Png, MARK.to_vec())),
             capture_on: false,
             busy: false,
             toast: None,
@@ -578,7 +582,7 @@ impl Launcher {
                     .items_center()
                     .gap(px(9.))
                     .pl(px(6.))
-                    .child(div().size(px(18.)).rounded(px(5.)).bg(rgb(0xE8BE74)))
+                    .child(img(self.mark.clone()).size(px(20.)))
                     .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c(QUIET)).child("Jagex Switcher")),
             )
             .child(
@@ -1810,6 +1814,47 @@ impl Launcher {
     }
 }
 
+/// Asks Windows for a window menu command, so a screen reader's Close goes through the same guard as Alt+F4.
+/// GPUI's own zoom can maximize but not restore.
+fn system_command(window: &Window, command: u32) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
+    use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(RawWindowHandle::Win32(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        let _ = unsafe { PostMessageW(Some(HWND(h.hwnd.get() as _)), WM_SYSCOMMAND, WPARAM(command as usize), LPARAM(0)) };
+    }
+}
+
+/// Drag area and window buttons over the artwork. Not gpui-component's TitleBar: its buttons have no names and take
+/// the theme's text colour, which is dark on dark artwork in the light theme.
+fn title_strip(window: &Window) -> Div {
+    use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE};
+    let hover = argb(0x1AFFFFFF);
+    let buttons = [
+        ("Minimize", '\u{E921}', WindowControlArea::Min, SC_MINIMIZE, hover),
+        if window.is_maximized() { ("Restore", '\u{E923}', WindowControlArea::Max, SC_RESTORE, hover) } else { ("Maximize", '\u{E922}', WindowControlArea::Max, SC_MAXIMIZE, hover) },
+        ("Close window", '\u{E8BB}', WindowControlArea::Close, SC_CLOSE, rgb(0xC42B1C).into()),
+    ];
+    // Windows also passes these presses on as normal clicks; occlude keeps them off a dialog's scrim.
+    div().absolute().top_0().left_0().right_0().h(px(34.)).flex().occlude().child(div().flex_1().window_control_area(WindowControlArea::Drag)).children(buttons.map(|(label, glyph, area, command, hover)| {
+        div()
+            .id(label)
+            .role(Role::Button)
+            .aria_label(label)
+            .window_control_area(area)
+            .w(px(46.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(white())
+            .hover(move |d| d.bg(hover))
+            .active(|d| d.opacity(0.7))
+            .child(icon(glyph, 10.))
+            // Windows handles the mouse from the control area; a screen reader's press comes here.
+            .on_a11y_action(AccessibleAction::Click, move |_, window, _| system_command(window, command))
+    }))
+}
+
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
@@ -1858,7 +1903,7 @@ impl Render for Launcher {
                 )
             })
             .when(self.busy, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(progress("busy", 1200))))
-            .child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().bg(transparent_black()).border_0()))
+            .child(title_strip(window))
     }
 }
 
