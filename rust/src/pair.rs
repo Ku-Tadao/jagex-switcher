@@ -202,11 +202,11 @@ pub fn start_share(paths: &Paths, profile: &str, on_closed: impl Fn(String) + Se
     }
     let cred_path = paths.cred_path(profile);
     if !cred_path.exists() {
-        return Err(format!("Vault credentials missing for '{profile}'. Re-import after logging in."));
+        return Err(format!("Vault credentials missing for '{profile}'. Capture this character again."));
     }
     let credentials = vault::read_vault_credentials(&cred_path)?;
     let display_name = vault::display_name_from_text(&credentials).filter(|d| !d.is_empty()).ok_or_else(|| {
-        format!("Vault credentials for '{profile}' have no JX_DISPLAY_NAME=. Re-import this profile.")
+        format!("Vault credentials for '{profile}' have no JX_DISPLAY_NAME=. Capture this character again.")
     })?;
     let cloudflared = ensure_cloudflared(paths)?;
     let package = Package { profile_name: profile.into(), display_name, credentials };
@@ -335,6 +335,7 @@ pub fn receive(paths: &Paths, tunnel_url: &str, code: &str, profile_name: &str) 
     } else {
         &package.profile_name
     };
+    let _vault = vault::lock();
     let name = vault::resolve_profile_name(paths, desired)?;
     vault::save_profile_credentials(paths, &name, &package.credentials)?;
     Ok(name)

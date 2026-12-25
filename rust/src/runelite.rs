@@ -73,10 +73,10 @@ pub fn begin_add_account(paths: &Paths) -> Result<()> {
     start_jagex_launcher(paths)
 }
 
-/// Add Current and Re-import: saves RuneLite's login unless Jagex already rejects it. Offline, it is saved unchecked.
+/// Saves RuneLite's login unless Jagex already rejects it. Offline, it is saved unchecked.
 pub fn import(paths: &Paths, profile_name: &str) -> Result<String> {
     if let Some(problem) = vault::read_text(&paths.live_creds).ok().and_then(|t| vault::parse_jx(&t).ok()).and_then(|env| session_problem(&env)) {
-        return Err(format!("RuneLite's saved login can't be used. {problem} Start the character from Jagex Launcher again, then add it."));
+        return Err(format!("RuneLite's saved login can't be used. {problem} Capture this character again."));
     }
     vault::import(paths, profile_name)
 }
@@ -119,7 +119,7 @@ pub fn play(paths: &Paths, name: &str) -> Result<String> {
     }
     let cred_path = paths.cred_path(name);
     if !cred_path.exists() {
-        return Err(format!("Vault credentials missing for '{name}'. Re-import after logging in."));
+        return Err(format!("Vault credentials missing for '{name}'. Capture this character again."));
     }
     vault::parse_jx(&vault::read_vault_credentials(&cred_path)?)?;
     if !paths.runelite_exe.exists() {
@@ -135,11 +135,14 @@ pub fn play(paths: &Paths, name: &str) -> Result<String> {
         .envs(&env)
         .spawn()
         .map_err(|e| format!("Could not start RuneLite: {e}"))?;
-    let mut profiles = vault::read_profiles(paths)?;
-    if let Some(meta) = profiles.get_mut(name) {
+    // The game is running by now, so a failure here must not read as a failed launch.
+    let _vault = vault::lock();
+    if let Ok(mut profiles) = vault::read_profiles(paths)
+        && let Some(meta) = profiles.get_mut(name)
+    {
         meta.last_played_at = Some(vault::now_iso());
+        let _ = vault::save_profiles(paths, &profiles);
     }
-    vault::save_profiles(paths, &profiles)?;
     Ok(note.into())
 }
 

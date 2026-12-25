@@ -27,7 +27,7 @@ One crate, next to the current app until cutover:
 rust/
   Cargo.toml
   build.rs            # icon + version resource
-  assets/             # landscape.png, app.ico (copied)
+  assets/             # landscape.jpg, mark.png, app.ico
   src/
     main.rs           # single instance, --self-check, window
     vault.rs          # profiles.json, credentials, DPAPI, JX parsing
@@ -57,7 +57,7 @@ Split `vault`, `runelite` and `pair` into a separate crate only if testing them 
 A throwaway window that proves GPUI can do the hard visual parts on Windows:
 
 1. Custom title bar over the artwork, with working drag, min/max/close and snap.
-2. `landscape.png` cover-fitted, anchored top-right, with the two gradient overlays.
+2. `landscape.jpg` cover-fitted, anchored top-right, with the two gradient overlays.
 3. Text input with placeholder, focus ring and selection.
 4. Modal dialog over a dimmed workspace with enter animation (fade + 14px slide, 220ms ease-out).
 5. Release build: measure exe size, cold start to first frame, idle RAM. Compare with the current C# build.
@@ -71,7 +71,7 @@ Port `SwitcherService` minus pairing, with unit tests that mirror `SelfCheck`:
 - JX parsing: only `JX_` lines, split on first `=`, values may contain `=`, required keys `JX_DISPLAY_NAME`, `JX_SESSION_ID`, `JX_CHARACTER_ID`, `JX_ACCESS_TOKEN`, `JX_REFRESH_TOKEN`.
 - Name rules: `[A-Za-z0-9_-]+`; resolve strips other characters, falls back to `Profile`, suffixes `_2`, `_3`… case-insensitively.
 - Import, add-account completion (import → capture off → delete live file), play (env vars, `lastPlayedAt`), rename (including case-only rename via temp file), remove, forget all.
-- Credential status: `Ready` / `Missing credentials` / `Needs re-import`.
+- Credential status: `Ready` / `Missing credentials` / `Unreadable credentials`.
 - Process checks for `JagexLauncher`, `RuneLite`, `osclient`.
 - **Interop test:** a vault written by the C# app must load and play from the Rust core, and the reverse.
 
@@ -85,8 +85,8 @@ Port `SwitcherService` minus pairing, with unit tests that mirror `SelfCheck`:
 ### 3. Main window
 
 - Sidebar (312px): brand, "Profiles" + count, search with Ctrl F hint, profile list (gradient initial avatar, ready dot, name, subtitle, last played), empty / no-match text, Add account, Transfer, Settings.
-- Stage: artwork, capture badge, status pill, character name (46px), profile / last played / saved, Play (Enter hint), Re-import (only when not ready), Manage. Welcome panel when there are no profiles.
-- Toast (5s, fades, top over artwork or bottom while a dialog is open), top busy bar.
+- Stage: artwork, capture badge, status pill, character name (46px), profile / last played / saved, Play (Enter hint), Capture again (instead of Play when not ready, next to it when the session expired), Manage. Welcome panel when there are no profiles.
+- Toast (5s, fades, top over artwork, above an open dialog), top busy bar.
 - Opens on the most recently played profile; window 1160×760, min 940×650, centered.
 
 ### 4. Dialogs
@@ -103,11 +103,11 @@ Add, capture progress, manage, transfer (send / receive segmented), settings, co
 
 ### 5. Input, themes, accessibility
 
-- Shortcuts: Enter play, Ctrl+F search, Ctrl+N add, F2 manage, Del remove, F5 refresh, Up/Down in search moves selection, Esc clears search, double-click plays, right-click menu (Play, Rename / manage, Re-import, Remove).
+- Shortcuts: Enter play, Ctrl+F search, Ctrl+N add, F2 manage, Del remove, F5 refresh, Up/Down in search moves selection, Esc clears search, double-click plays, right-click menu (Play, Rename / manage, Capture again, Remove).
 - Single instance (`Local\JagexSwitcher.SingleInstance` + message box). Block closing while an operation runs.
 - Theme: System / Dark / Light saved to `ui-theme.txt`. High contrast: system colours, artwork hidden, live switch.
 - **Accessibility check:** Avalonia exposes names to screen readers today. Verify how much GPUI supports on Windows; if it is far behind, decide whether that blocks cutover.
-  - Result: gpui-pre 0.3.15 ships AccessKit with a Windows UIA adapter. Elements with an id and a role are exposed. Buttons, the profile list, inputs, theme radios, the capture checkbox, dialogs and the context menu now carry roles and names, verified with a UI Automation tree dump. Not a cutover blocker. Still missing: the custom title bar buttons, and live announcements for the toast.
+  - Result: gpui-pre 0.3.15 ships AccessKit with a Windows UIA adapter. Elements with an id and a role are exposed. Buttons, the profile list, inputs, theme radios, the capture checkbox, dialogs, the context menu and the title bar buttons now carry roles and names, verified with a UI Automation tree dump. The toast and dialog errors are live regions. Not a cutover blocker.
 
 ### 6. Checks and release
 

@@ -49,7 +49,7 @@ fn self_check_passes() {
 #[test]
 fn parse_reports_missing_keys() {
     let err = vault::parse_jx("JX_DISPLAY_NAME=a\nJX_SESSION_ID=b").unwrap_err();
-    assert_eq!(err, "Vault credentials missing JX_CHARACTER_ID, JX_ACCESS_TOKEN, JX_REFRESH_TOKEN. Re-import this profile.");
+    assert_eq!(err, "Vault credentials missing JX_CHARACTER_ID, JX_ACCESS_TOKEN, JX_REFRESH_TOKEN. Capture this character again.");
     assert!(vault::parse_jx("JX_DISPLAY_NAME=a\r\nJX_SESSION_ID=b\r\nJX_CHARACTER_ID=c\r\nJX_ACCESS_TOKEN=d\r\nJX_REFRESH_TOKEN=e\r\n").is_ok());
 }
 
@@ -138,6 +138,47 @@ fn rename_remove_forget() {
 }
 
 #[test]
+fn failed_rename_keeps_the_old_profile() {
+    let sb = Sandbox::new("rename-fail");
+    let p = &sb.paths;
+    sb.login(CREDS);
+    vault::import(p, "Main").unwrap();
+    // A folder in the temp file's place makes saving profiles.json fail.
+    let blocker = p.vault_root.join("profiles.json.tmp");
+    for new in ["Iron", "MAIN"] {
+        fs::create_dir(&blocker).unwrap();
+        assert!(vault::rename(p, "Main", new).unwrap_err().starts_with("Could not write "));
+        let list = vault::get_profiles(p).unwrap();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].status), (1, "Main", CredentialStatus::Ready));
+        assert!(new == "MAIN" || !p.cred_path(new).exists());
+
+        fs::remove_dir(&blocker).unwrap();
+        vault::rename(p, "Main", new).unwrap();
+        let list = vault::get_profiles(p).unwrap();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].status), (1, new, CredentialStatus::Ready));
+        vault::rename(p, new, "Main").unwrap();
+    }
+}
+
+#[test]
+fn concurrent_changes_keep_the_vault_whole() {
+    let sb = Sandbox::new("race");
+    let p = &sb.paths;
+    sb.login(CREDS);
+    vault::import(p, "Kept").unwrap();
+    for i in 0..20 {
+        vault::import(p, &format!("Old{i}")).unwrap();
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| (0..20).for_each(|i| assert_eq!(vault::import(p, &format!("New{i}")).unwrap(), format!("New{i}"))));
+        s.spawn(|| (0..20).for_each(|i| vault::remove(p, &format!("Old{i}")).unwrap()));
+    });
+    let list = vault::get_profiles(p).unwrap();
+    assert_eq!(list.len(), 21);
+    assert!(list.iter().all(|i| !i.name.starts_with("Old") && i.status == CredentialStatus::Ready));
+}
+
+#[test]
 fn reads_csharp_style_profiles_json() {
     let sb = Sandbox::new("csjson");
     let p = &sb.paths;
@@ -192,7 +233,7 @@ fn add_account_flow_and_play_errors() {
     assert_eq!(runelite::play(p, "Nope").unwrap_err(), "Unknown profile 'Nope'.");
     assert!(runelite::play(p, "OakEmber").unwrap_err().starts_with("RuneLite not found at "));
     fs::remove_file(p.cred_path("OakEmber")).unwrap();
-    assert_eq!(runelite::play(p, "OakEmber").unwrap_err(), "Vault credentials missing for 'OakEmber'. Re-import after logging in.");
+    assert_eq!(runelite::play(p, "OakEmber").unwrap_err(), "Vault credentials missing for 'OakEmber'. Capture this character again.");
     assert!(runelite::start_jagex_launcher(p).unwrap_err().starts_with("Jagex Launcher not found at "));
 }
 
@@ -410,6 +451,65 @@ fn parses_jagex_redirects() {
     assert_eq!(redirect_params("http://localhost/#error=login_required&state=s")["error"], "login_required");
     assert!(is_redirect("http://localhost/#code=1") && is_redirect("jagex:code=1") && !is_redirect("http://localhost.evil.com/"));
     assert!(!is_redirect("https://account.jagex.com/oauth2/auth?redirect_uri=http://localhost"));
+}
+
+#[test]
+fn sessions_land_in_every_profile_of_a_character() {
+    use crate::jagex::{Character, SignedIn, save_characters};
+    let sb = Sandbox::new("sessions");
+    let p = &sb.paths;
+    for (name, id) in [("Main", "c1"), ("MainCopy", "c1"), ("Other", "c9"), ("Removed", "c2")] {
+        sb.login(&CREDS.replace("JX_CHARACTER_ID=c", &format!("JX_CHARACTER_ID={id}")));
+        vault::import(p, name).unwrap();
+    }
+    vault::remove(p, "Removed").unwrap();
+    let session = |name: &str| vault::parse_jx(&vault::read_vault_credentials(&p.cred_path(name)).unwrap()).unwrap()["JX_SESSION_ID"].clone();
+    let character = |id: &str, name: &str| Character { id: id.into(), display_name: name.into() };
+    let signed = SignedIn { session_id: "new".into(), characters: vec![character("c1", "Oak Ember"), character("c2", "Removed")] };
+
+    assert_eq!(save_characters(p, &signed, false).unwrap(), ["Main", "MainCopy"]);
+    assert_eq!((session("Main"), session("MainCopy"), session("Other")), ("new".into(), "new".into(), "s".into()));
+    assert!(!vault::read_profiles(p).unwrap().contains("Removed") && !p.cred_path("Removed").exists());
+
+    assert_eq!(save_characters(p, &signed, true).unwrap(), ["Main", "MainCopy", "Removed"]);
+    assert_eq!(session("Removed"), "new");
+}
+
+#[test]
+fn stored_sign_ins() {
+    use crate::jagex::{Account, load_account, save_account, sign_out};
+    let sb = Sandbox::new("sign-ins");
+    let p = &sb.paths;
+    sign_out(p).unwrap(); // nothing to delete yet
+    assert!(load_account(p, "a-1").unwrap().is_none());
+    assert!(load_account(p, "../profiles").is_err());
+
+    let account = Account { token: "t1".into(), characters: vec!["c1".into(), "c2".into()] };
+    save_account(p, "a-1", &account).unwrap();
+    let file = p.vault_root.join("jagex/a-1.dat");
+    assert!(!fs::read_to_string(&file).unwrap().contains("t1"));
+    let loaded = load_account(p, "a-1").unwrap().unwrap();
+    assert_eq!((loaded.token, loaded.characters), (account.token.clone(), account.characters.clone()));
+
+    // From before the character list.
+    vault::write_vault_credentials(&file, "t0").unwrap();
+    let old = load_account(p, "a-1").unwrap().unwrap();
+    assert_eq!((old.token.as_str(), old.characters.len()), ("t0", 0));
+
+    // Unreadable, but a new sign-in can replace it.
+    fs::write(&file, "JagexSwitcher-DPAPI:v1\nnot-base64!").unwrap();
+    assert!(load_account(p, "a-1").is_err());
+    save_account(p, "a-1", &account).unwrap();
+    assert_eq!(load_account(p, "a-1").unwrap().unwrap().token, "t1");
+
+    let webview = p.vault_root.join("webview");
+    fs::create_dir_all(webview.join("EBWebView")).unwrap();
+    fs::write(webview.join("EBWebView/Cookies"), "x").unwrap();
+    sb.login(CREDS);
+    vault::import(p, "Main").unwrap();
+    sign_out(p).unwrap();
+    assert!(!file.exists() && !file.parent().unwrap().exists() && !webview.exists());
+    assert_eq!(vault::get_profiles(p).unwrap().len(), 1);
 }
 
 /// Live: renews every saved profile through the stored Jagex sign-ins. `cargo test live_refresh -- --ignored --nocapture`

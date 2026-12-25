@@ -12,6 +12,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 const ORIGIN: &str = "https://account.jagex.com";
@@ -33,17 +34,32 @@ pub struct SignedIn {
     pub characters: Vec<Character>,
 }
 
+// Lock order: RENEWING, then EXCHANGE or `vault::lock()`. Those last two are never held together.
+
+/// One renewal or sign-in at a time: Jagex replaces the refresh token on use, so two at once would race for it.
+static RENEWING: Mutex<()> = Mutex::new(());
+/// Held from spending a token until its replacement is on disk.
+static EXCHANGE: Mutex<()> = Mutex::new(());
+
 // ---- small helpers ----
 
+/// An unreachable Jagex fails within seconds, so Play is not held up. A server that answers slowly gets the full 20.
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(20))).http_status_as_error(false).build().into()
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 fn random_b64(bytes: usize) -> String {
     use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
     let mut buf = vec![0u8; bytes];
     // SAFETY: fills our own buffer.
-    let _ = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    let status = unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    assert!(status.is_ok(), "BCryptGenRandom failed");
     B64URL.encode(buf)
 }
 
@@ -51,7 +67,8 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
     let mut out = [0u8; 32];
     // SAFETY: pseudo-handle hash into a 32-byte buffer.
-    let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
+    let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut out) };
+    assert!(status.is_ok(), "BCryptHash failed");
     out
 }
 
@@ -123,19 +140,19 @@ fn token_path(paths: &Paths, sub: &str) -> Result<std::path::PathBuf> {
 
 /// A stored sign-in: its refresh token, and the character IDs on the account (empty until first learned).
 #[derive(Default)]
-struct Account {
-    token: String,
-    characters: Vec<String>,
+pub(crate) struct Account {
+    pub(crate) token: String,
+    pub(crate) characters: Vec<String>,
 }
 
-fn save_account(paths: &Paths, sub: &str, account: &Account) -> Result<()> {
+pub(crate) fn save_account(paths: &Paths, sub: &str, account: &Account) -> Result<()> {
     let path = token_path(paths, sub)?;
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| format!("Could not create the vault folder: {e}"))?;
     vault::write_vault_credentials(&path, &format!("{}\ncharacters={}", account.token, account.characters.join(",")))
 }
 
 /// Files from before the character list hold only the token.
-fn load_account(paths: &Paths, sub: &str) -> Result<Option<Account>> {
+pub(crate) fn load_account(paths: &Paths, sub: &str) -> Result<Option<Account>> {
     let path = token_path(paths, sub)?;
     if !path.exists() {
         return Ok(None);
@@ -178,6 +195,31 @@ fn token_request(form: &[(&str, &str)]) -> std::result::Result<LauncherTokens, (
     let id_token = v["id_token"].as_str().unwrap_or_default().to_string();
     let sub = jwt_claims(&id_token).map_err(|e| (0, e))?["sub"].as_str().unwrap_or_default().to_string();
     Ok(LauncherTokens { refresh_token: v["refresh_token"].as_str().unwrap_or_default().to_string(), id_token, sub })
+}
+
+/// Spends a sign-in code or refresh token. The new refresh token is on disk before this returns.
+fn exchange(paths: &Paths, form: &[(&str, &str)]) -> std::result::Result<(LauncherTokens, Account), (u16, String)> {
+    let _in_flight = EXCHANGE.lock().unwrap_or_else(PoisonError::into_inner);
+    let tokens = token_request(form)?;
+    // A damaged old file must not cost us the new token. The character list is learned again in `finish`.
+    let mut account = load_account(paths, &tokens.sub).ok().flatten().unwrap_or_default();
+    if !tokens.refresh_token.is_empty() {
+        account.token = tokens.refresh_token.clone();
+        save_account(paths, &tokens.sub, &account).map_err(|e| (0, e))?;
+    }
+    Ok((tokens, account))
+}
+
+/// Blocks every later token exchange. False while one is in flight: ending the process then would lose the new token.
+/// Permanent for this process, so call it only when the app is about to close.
+pub fn stop_token_exchanges() -> bool {
+    match EXCHANGE.try_lock() {
+        Err(TryLockError::WouldBlock) => false,
+        held => {
+            std::mem::forget(held);
+            true
+        }
+    }
 }
 
 fn create_session(game_id_token: &str) -> Result<String> {
@@ -232,17 +274,20 @@ enum Window {
 
 /// Runs this exe in `--jagex-auth` mode and returns the redirect URL it caught.
 fn browse(paths: &Paths, url: &str, window: Window) -> Result<String> {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     // Unit tests run from the test binary, which has no helper mode: use the built app instead.
     let exe = if cfg!(test) { concat!(env!("CARGO_MANIFEST_DIR"), "/target/debug/jagex-switcher.exe").into() } else { std::env::current_exe().map_err(|e| e.to_string())? };
     let mode = if window == Window::Hidden { "hidden" } else { "visible" };
     let mut child = Command::new(exe)
-        .args(["--jagex-auth", mode, &webview_dir(paths).to_string_lossy(), url])
+        .args(["--jagex-auth", mode, &webview_dir(paths).to_string_lossy()])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Could not open the sign-in window: {e}"))?;
+    // The URL carries an id_token, and command lines are readable by other processes. A failed write shows in the exit code.
+    let _ = writeln!(child.stdin.take().unwrap(), "{url}");
     // Hidden attempts must finish quickly or they're waiting on a user who can't see them.
     if window == Window::Hidden {
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
@@ -256,8 +301,11 @@ fn browse(paths: &Paths, url: &str, window: Window) -> Result<String> {
     }
     let mut out = String::new();
     child.stdout.take().unwrap().read_to_string(&mut out).map_err(|e| e.to_string())?;
-    let _ = child.wait();
-    out.lines().find_map(|l| l.strip_prefix("redirect ")).map(str::to_string).ok_or_else(|| "Sign-in was cancelled.".into())
+    let status = child.wait().map_err(|e| e.to_string())?;
+    out.lines().find_map(|l| l.strip_prefix("redirect ")).map(str::to_string).ok_or_else(|| match status.code() {
+        Some(3 | 4) => "Could not open the sign-in window. Install or repair the Microsoft Edge WebView2 Runtime.".into(),
+        _ => "Sign-in was cancelled.".into(),
+    })
 }
 
 fn webview_dir(paths: &Paths) -> std::path::PathBuf {
@@ -296,14 +344,9 @@ fn game_id_token(paths: &Paths, launcher_id_token: &str, window: Window) -> Resu
 }
 
 /// `interactive`: may show a Jagex window when Jagex wants the user. The startup check passes false.
-fn finish(paths: &Paths, tokens: LauncherTokens, window: Window, interactive: bool) -> Result<SignedIn> {
-    let mut account = load_account(paths, &tokens.sub)?.unwrap_or_default();
-    // Jagex replaces the refresh token on every use: store the new one before anything else can fail.
-    if !tokens.refresh_token.is_empty() {
-        account.token = tokens.refresh_token.clone();
-        save_account(paths, &tokens.sub, &account)?;
-    }
-    let game_token = match game_id_token(paths, &tokens.id_token, window) {
+fn finish(paths: &Paths, tokens: LauncherTokens, mut account: Account, interactive: bool) -> Result<SignedIn> {
+    // Try silently first: the cookies of the last sign-in are usually enough.
+    let game_token = match game_id_token(paths, &tokens.id_token, Window::Hidden) {
         Err(e) if e == "needs-user" && interactive => game_id_token(paths, &tokens.id_token, Window::Visible)?,
         Err(e) if e == "needs-user" => return Err("Jagex wants you to confirm the sign-in. Press Play.".into()),
         other => other?,
@@ -340,7 +383,9 @@ pub fn sign_in(paths: &Paths) -> Result<SignedIn> {
         return Err("Sign-in response did not match the request.".into());
     }
     let code = params.get("code").ok_or("Jagex did not return a sign-in code.")?;
-    let tokens = token_request(&[
+    // Not before the window closes: a background renewal must not wait for the user to type.
+    let _one_at_a_time = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (tokens, account) = exchange(paths, &[
         ("grant_type", "authorization_code"),
         ("client_id", LAUNCHER_CLIENT),
         ("code", code),
@@ -348,15 +393,14 @@ pub fn sign_in(paths: &Paths) -> Result<SignedIn> {
         ("redirect_uri", LAUNCHER_REDIRECT),
     ])
     .map_err(|(_, e)| e)?;
-    // Right after a visible sign-in the cookies are fresh, so try silently first.
-    finish(paths, tokens, Window::Hidden, true)
+    finish(paths, tokens, account, true)
 }
 
 /// New game session from the stored refresh token.
 fn refresh(paths: &Paths, sub: &str, interactive: bool) -> Result<SignedIn> {
     let account = load_account(paths, sub)?.ok_or("No saved Jagex sign-in for this account. Sign in again.")?;
-    let tokens = match token_request(&[("grant_type", "refresh_token"), ("client_id", LAUNCHER_CLIENT), ("refresh_token", &account.token)]) {
-        Ok(t) => t,
+    let (tokens, account) = match exchange(paths, &[("grant_type", "refresh_token"), ("client_id", LAUNCHER_CLIENT), ("refresh_token", &account.token)]) {
+        Ok(done) => done,
         Err((400 | 401, _)) => {
             forget_account(paths, sub);
             return Err("The saved Jagex sign-in has expired. Sign in with Jagex again.".into());
@@ -366,7 +410,7 @@ fn refresh(paths: &Paths, sub: &str, interactive: bool) -> Result<SignedIn> {
     if tokens.sub != sub {
         return Err("Jagex returned a different account.".into());
     }
-    finish(paths, tokens, Window::Hidden, interactive)
+    finish(paths, tokens, account, interactive)
 }
 
 /// Jagex accounts signed in through the switcher.
@@ -378,9 +422,7 @@ fn accounts(paths: &Paths) -> Vec<String> {
 /// A new session for `character` from a stored sign-in that has it; it lands in every profile of every character on
 /// that account. `Ok(false)`: no stored sign-in has this character.
 pub fn renew_character(paths: &Paths, character: &str, interactive: bool) -> Result<bool> {
-    // Jagex replaces the refresh token on use, so two renewals at once would race for it.
-    static RENEWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = RENEWING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_at_a_time = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
     // Sign-ins known to have the character first, then ones whose characters are not known yet.
     let mut candidates: Vec<(bool, String)> = accounts(paths)
         .into_iter()
@@ -408,6 +450,7 @@ pub fn renew_character(paths: &Paths, character: &str, interactive: bool) -> Res
 /// Writes the session into every profile of each character on the account, however the profile was added.
 /// `create` adds a profile for a character that has none.
 pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result<Vec<String>> {
+    let _vault = vault::lock();
     let existing: Vec<(String, String)> = vault::read_profiles(paths)?
         .sorted()
         .into_iter()
@@ -429,14 +472,45 @@ pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result
     Ok(names)
 }
 
+/// Deletes every stored Jagex sign-in and the sign-in window's cookies. Saved profiles stay.
+pub fn sign_out(paths: &Paths) -> Result<()> {
+    let _no_renewal = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
+    let remove = |dir: &std::path::Path| std::fs::remove_dir_all(dir).or_else(|e| if dir.exists() { Err(e) } else { Ok(()) });
+    let tokens = paths.vault_root.join("jagex");
+    remove(&tokens).map_err(|e| format!("Could not delete {}: {e}", tokens.display()))?;
+    let webview = webview_dir(paths);
+    let mut tries = 1;
+    while let Err(e) = remove(&webview) {
+        if tries == 5 {
+            return Err(format!("The saved Jagex sign-ins are deleted, but {} is still in use: {e}. Delete that folder yourself.", webview.display()));
+        }
+        tries += 1;
+        // WebView2 processes keep their files open for a moment after a sign-in window closes.
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    Ok(())
+}
+
 // ---- helper process ----
 
-/// `--jagex-auth <hidden|visible> <webview dir> <url>`: one WebView2 window that prints the first Jagex redirect and exits.
+/// `--jagex-auth <hidden|visible> <webview dir>`, with the URL on stdin: one WebView2 window that prints the first Jagex
+/// redirect and exits. Exit codes: 1 closed or timed out, 2 bad arguments, 3 no window, 4 no WebView2.
 pub fn run_auth_window(args: &[String]) -> ! {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoop};
     use tao::window::WindowBuilder;
-    let [mode, data_dir, url] = args else { std::process::exit(2) };
+    let [mode, data_dir] = args else { std::process::exit(2) };
+    if mode == "hidden" {
+        // The switcher stops us after 25 s. This is for when it closed first and nobody would.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            std::process::exit(1);
+        });
+    }
+    let mut url = String::new();
+    if std::io::stdin().read_line(&mut url).is_err() || url.trim().is_empty() {
+        std::process::exit(2);
+    }
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("Sign in to Jagex")
@@ -446,7 +520,7 @@ pub fn run_auth_window(args: &[String]) -> ! {
         .unwrap_or_else(|_| std::process::exit(3));
     let mut context = wry::WebContext::new(Some(data_dir.into()));
     let _webview = wry::WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(url.as_str())
+        .with_url(url.trim())
         .with_navigation_handler(|target: String| {
             if is_redirect(&target) {
                 println!("redirect {target}");

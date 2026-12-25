@@ -6,12 +6,22 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub type Result<T> = std::result::Result<T, String>;
 
 const ENCRYPTED_PREFIX: &str = "JagexSwitcher-DPAPI:v1\n";
 const REQUIRED_KEYS: [&str; 5] = ["JX_DISPLAY_NAME", "JX_SESSION_ID", "JX_CHARACTER_ID", "JX_ACCESS_TOKEN", "JX_REFRESH_TOKEN"];
+
+static VAULT: Mutex<()> = Mutex::new(());
+
+/// Held by everything that changes the vault, because the startup session check writes it while the user works.
+/// Not reentrant. Never hold it across network, WebView2 or starting a process.
+pub fn lock() -> MutexGuard<'static, ()> {
+    VAULT.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Every location the switcher touches. Tests point these at a temp folder.
 #[derive(Clone, Debug)]
@@ -64,7 +74,7 @@ impl CredentialStatus {
         match self {
             Self::Ready => "Ready",
             Self::Missing => "Missing credentials",
-            Self::NeedsReimport => "Needs re-import",
+            Self::NeedsReimport => "Unreadable credentials",
         }
     }
 }
@@ -148,6 +158,7 @@ pub fn read_profiles(paths: &Paths) -> Result<Profiles> {
     Ok(profiles)
 }
 
+/// The caller holds `vault::lock()`.
 pub fn save_profiles(paths: &Paths, profiles: &Profiles) -> Result<()> {
     let mut ordered = serde_json::Map::new();
     for (name, meta) in profiles.sorted() {
@@ -161,9 +172,16 @@ pub fn save_profiles(paths: &Paths, profiles: &Profiles) -> Result<()> {
 pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let mut temp = path.as_os_str().to_owned();
     temp.push(".tmp");
-    fs::write(&temp, content).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    // std::fs::rename replaces an existing file on Windows.
-    fs::rename(&temp, path).map_err(|e| format!("Could not write {}: {e}", path.display()))
+    let write = || {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(content.as_bytes())?;
+        // Without this, a power cut can keep the rename and lose the contents.
+        file.sync_all()?;
+        drop(file);
+        // std::fs::rename replaces an existing file on Windows.
+        fs::rename(&temp, path)
+    };
+    write().map_err(|e| format!("Could not write {}: {e}", path.display()))
 }
 
 pub fn read_text(path: &Path) -> std::io::Result<String> {
@@ -198,7 +216,7 @@ pub fn parse_jx(text: &str) -> Result<BTreeMap<String, String>> {
     }
     let missing: Vec<_> = REQUIRED_KEYS.iter().filter(|k| !env.contains_key(**k)).copied().collect();
     if !missing.is_empty() {
-        return Err(format!("Vault credentials missing {}. Re-import this profile.", missing.join(", ")));
+        return Err(format!("Vault credentials missing {}. Capture this character again.", missing.join(", ")));
     }
     Ok(env)
 }
@@ -303,6 +321,7 @@ pub fn get_profiles(paths: &Paths) -> Result<Vec<ProfileInfo>> {
         .collect())
 }
 
+/// The caller holds `vault::lock()` until the name is saved.
 pub fn resolve_profile_name(paths: &Paths, desired: &str) -> Result<String> {
     let profiles = read_profiles(paths)?;
     Ok(resolve_available_name(desired, |n| profiles.contains(n)))
@@ -310,8 +329,9 @@ pub fn resolve_profile_name(paths: &Paths, desired: &str) -> Result<String> {
 
 /// Saves the live credentials.properties into the vault. Returns the profile name used.
 pub fn import(paths: &Paths, profile_name: &str) -> Result<String> {
+    let _vault = lock();
     if !paths.live_creds.exists() {
-        return Err(format!("No live credentials at {}. Log in via Jagex Launcher -> RuneLite first.", paths.live_creds.display()));
+        return Err(format!("No live credentials at {}. Use Add account to capture a character.", paths.live_creds.display()));
     }
     let credentials = read_text(&paths.live_creds).map_err(|e| format!("Could not read {}: {e}", paths.live_creds.display()))?;
     let profiles = read_profiles(paths)?;
@@ -326,6 +346,7 @@ pub fn import(paths: &Paths, profile_name: &str) -> Result<String> {
     Ok(name)
 }
 
+/// The caller holds `vault::lock()`.
 pub fn save_profile_credentials(paths: &Paths, name: &str, credentials: &str) -> Result<()> {
     assert_profile_name(name)?;
     let env = parse_jx(credentials)?;
@@ -343,6 +364,7 @@ pub fn save_profile_credentials(paths: &Paths, name: &str, credentials: &str) ->
 }
 
 pub fn rename(paths: &Paths, old: &str, new: &str) -> Result<()> {
+    let _vault = lock();
     assert_profile_name(old)?;
     assert_profile_name(new)?;
     let mut profiles = read_profiles(paths)?;
@@ -357,22 +379,21 @@ pub fn rename(paths: &Paths, old: &str, new: &str) -> Result<()> {
     if new_path.exists() && !same_ignoring_case {
         return Err(format!("Vault credentials already exist for '{new}'."));
     }
-    if old_path.exists() && old != new {
-        let moved = if same_ignoring_case {
-            // Case-only rename: hop through a temp name so Windows records the new casing.
-            let mut temp = old_path.as_os_str().to_owned();
-            temp.push(".rename");
-            fs::rename(&old_path, &temp).and_then(|_| fs::rename(&temp, &new_path))
-        } else {
-            fs::rename(&old_path, &new_path)
-        };
-        moved.map_err(|e| format!("Could not rename the vault credentials: {e}"))?;
+    let moved = old_path.exists() && old != new;
+    if moved {
+        fs::rename(&old_path, &new_path).map_err(|e| format!("Could not rename the vault credentials: {e}"))?;
     }
     profiles.0.insert(new.to_string(), meta);
-    save_profiles(paths, &profiles)
+    save_profiles(paths, &profiles).inspect_err(|_| {
+        // profiles.json still has the old name, so the credentials must keep it too.
+        if moved {
+            let _ = fs::rename(&new_path, &old_path);
+        }
+    })
 }
 
 pub fn remove(paths: &Paths, name: &str) -> Result<()> {
+    let _vault = lock();
     assert_profile_name(name)?;
     let mut profiles = read_profiles(paths)?;
     if profiles.remove(name).is_none() {
@@ -386,6 +407,7 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
 }
 
 pub fn forget_all(paths: &Paths) -> Result<()> {
+    let _vault = lock();
     let creds = paths.creds_dir();
     if creds.exists() {
         fs::remove_dir_all(&creds).map_err(|e| format!("Could not delete {}: {e}", creds.display()))?;

@@ -6,7 +6,7 @@ A Windows account switcher for Old School RuneScape and RuneLite. Save a profile
 
 [Download the latest release](https://github.com/Ku-Tadao/jagex-switcher/releases/latest) · [Setup guide](docs/ACCOUNT_SWITCHER.md) · [Privacy](docs/PRIVACY.md)
 
-![Jagex Switcher switching between sample characters, adding an account, sharing a pair code, and changing theme](docs/assets/launcher.webp)
+![Jagex Switcher switching between sample characters, adding an account, managing and transferring a profile, and changing theme](docs/assets/launcher.webp)
 
 *Sample accounts shown. Built with Rust and GPUI, with dark, light, and Windows high-contrast support.*
 
@@ -16,31 +16,31 @@ A Windows account switcher for Old School RuneScape and RuneLite. Save a profile
 - **Capture once:** guided setup through Jagex Launcher saves the character you launch in RuneLite.
 - **Keep sessions local:** saved credentials are encrypted for your Windows user account.
 - **Move to another PC:** optional pairing transfers one profile using a temporary URL and an eight-digit code.
-- **Stay in control:** rename, re-import, or remove profiles, with confirmation before deletion.
+- **Stay in control:** rename, capture again, or remove profiles, with confirmation before a saved session is replaced or deleted.
 
 ## Get started
 
 You need **Windows x64**, **Jagex Launcher**, and **RuneLite** installed for the same Windows user. The release is a single native executable with nothing else to install. Downloads require repository access while this project is private.
 
 1. Download `JagexSwitcher.exe` from [Releases](https://github.com/Ku-Tadao/jagex-switcher/releases/latest) and run it.
-2. Close any running RuneLite or official game client, then choose **Add Account**.
+2. Close any running RuneLite or official game client, then choose **Add account**.
 3. Optionally name the profile and select **Open launcher & capture**.
 4. Sign in through Jagex Launcher, select your character, and launch **RuneLite**. Keep Jagex Launcher open while capture completes.
 5. Once the profile appears, select it and choose **Play in RuneLite** for future launches.
 
-Repeat capture for each character. A blank profile name uses the captured character name. **Add Current** imports an existing RuneLite credential file without starting guided capture.
+Repeat capture for each character. A blank profile name uses the captured character name. **Import current login** in the same dialog saves the login RuneLite last wrote to this PC, without guided capture.
 
 Saved sessions expire after a while. The switcher picks a working session for each character in this order:
 
 1. The profile's saved session, if Jagex still accepts it.
 2. A new session from a **Sign in with Jagex** sign-in that has this character (see below). This works for every profile of that character, however you added it.
-3. Otherwise the profile shows **Session expired**: sign in through Jagex Launcher and capture the character again.
+3. Otherwise the profile shows **Session expired**: choose **Capture again** and start the character from Jagex Launcher. The new session replaces the old one in the same profile.
 
-This check runs in the background when the app opens and again when you press **Play**, without starting the game. **Add Current** and **Re-import** refuse a RuneLite login that Jagex has already rejected. The switcher never sees or stores your Jagex password.
+This check runs in the background when the app opens and again when you press **Play**, without starting the game. **Import current login** refuses a RuneLite login that Jagex has already rejected. The switcher never sees or stores your Jagex password.
 
 ### Optional: Sign in with Jagex (experimental)
 
-Captured sessions cannot be renewed, because Jagex Launcher only hands RuneLite a session ID. If you want profiles that renew themselves, **Add Account > Sign in with Jagex…** signs in to your Jagex account in a window inside the switcher instead.
+Captured sessions cannot be renewed, because Jagex Launcher only hands RuneLite a session ID. If you want profiles that renew themselves, **Add account > Sign in with Jagex…** signs in to your Jagex account in a window inside the switcher instead.
 
 1. Read the warning and confirm. A window opens with Jagex's own sign-in page. Enter your login and 2FA there.
 2. The switcher saves one profile per character on that Jagex account.
@@ -50,7 +50,7 @@ Captured sessions cannot be renewed, because Jagex Launcher only hands RuneLite 
 
 ## Transfer a profile
 
-1. On the sending PC, select a profile and open **Transfer > Send > Create secure pair**.
+1. On the sending PC, select a profile and open **Transfer > Send > Create pair**.
 2. On the other PC, open **Transfer > Receive**, paste the **Pair URL** and **Pair code**, and choose **Receive profile**.
 3. Keep the sending app open until the import finishes.
 
@@ -73,7 +73,7 @@ The vault lives outside the application and repository:
 
 Credential encryption is tied to your Windows user, so copying the vault to another PC is not a supported transfer method. Profile metadata is not encrypted.
 
-To sign the switcher out of a Jagex account, delete the `jagex` and `webview` folders.
+**Forget all profiles** deletes the saved profiles and also signs the switcher out of Jagex. To sign out and keep the profiles, close the app and delete the `jagex` and `webview` folders.
 
 Guided capture temporarily enables RuneLite's credential export. After a successful capture, the app disables it and deletes the live export. Cancelling capture also disables export. Normal **Play** disables capture unless you explicitly keep it enabled in advanced settings.
 
@@ -91,7 +91,7 @@ There is no app analytics service or developer-operated backend. See the [privac
 | Delete | Remove the selected profile after confirmation |
 | Escape | Close a dialog or cancel guided capture |
 
-Right-click a profile for play, management, re-import, and removal actions.
+Right-click a profile to play it, manage it, capture it again, or remove it.
 
 ## Build from source
 
