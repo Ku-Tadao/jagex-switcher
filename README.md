@@ -6,7 +6,7 @@ A Windows account switcher for Old School RuneScape and RuneLite. Save a profile
 
 [Download the latest release](https://github.com/Ku-Tadao/jagex-switcher/releases/latest) · [Setup guide](docs/ACCOUNT_SWITCHER.md) · [Privacy](docs/PRIVACY.md)
 
-![Jagex Switcher switching between sample characters, adding an account, sharing a pair code, and changing theme](docs/assets/launcher.webp)
+![Jagex Switcher switching between sample characters, adding an account, managing and transferring a profile, and changing theme](docs/assets/launcher.webp)
 
 *Sample accounts shown. Built with Rust and GPUI, with dark, light, and Windows high-contrast support.*
 
