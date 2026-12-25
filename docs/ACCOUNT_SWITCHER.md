@@ -2,7 +2,7 @@
 
 Switch between Jagex account characters on one Windows user by launching RuneLite with saved Jagex session values.
 
-**Last updated:** 2026-11-30
+**Last updated:** 2026-12-25
 
 ---
 
@@ -19,8 +19,6 @@ That file holds the `JX_*` values RuneLite needs to log in without a password pr
 Saved vault credential files are encrypted with Windows DPAPI for the current Windows user. Older plaintext vault files can still be read and are rewritten encrypted when re-imported.
 
 We do **not** copy `%LOCALAPPDATA%\Jagex Launcher\` — the launcher rejects restored OAuth snapshots on current versions.
-
-More background: [LAUNCH_AND_LOGIN.md](LAUNCH_AND_LOGIN.md).
 
 ---
 
@@ -45,6 +43,19 @@ Capture toggles and prepare-login controls are under **Settings > Advanced captu
 Manual alternative: RuneLite (configure) → Client arguments → `--insecure-write-credentials` → Save.
 
 Use **Add Current** only when RuneLite has already written a valid Jagex `credentials.properties` file. It imports the current file without opening Jagex Launcher or watching processes.
+
+---
+
+## Sign in with Jagex (optional)
+
+Captured sessions expire and cannot be renewed. **Add account > Sign in with Jagex…** signs in on Jagex's own page in a window inside the app and saves one profile per character on that Jagex account.
+
+- Expired sessions of those characters renew when the app opens or when you press **Play**, in every profile of the character, however you added it.
+- A Jagex window only appears again if Jagex wants you to confirm the sign-in, and only after you press **Play**.
+- The app keeps an encrypted refresh token per Jagex account in `jagex\` and the window's cookies in `webview\`. It never sees or stores your password.
+- **Forget all profiles** also signs out of Jagex. To sign out and keep the profiles, close the app and delete those two folders.
+
+Jagex does not officially support third-party sign-ins. Use it at your own risk, or stay with capture.
 
 ---
 
@@ -101,6 +112,8 @@ The share also expires automatically after 15 minutes and after five wrong code 
   credentials\
     main.properties      # DPAPI-encrypted session values
     alt.properties
+  jagex\                 # DPAPI-encrypted sign-in tokens, only with Sign in with Jagex
+  webview\               # cookies of the Jagex sign-in window, only if you use it
   tools\
     cloudflared.exe      # downloaded on first pair send
 ```

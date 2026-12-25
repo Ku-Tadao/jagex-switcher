@@ -73,7 +73,7 @@ The vault lives outside the application and repository:
 
 Credential encryption is tied to your Windows user, so copying the vault to another PC is not a supported transfer method. Profile metadata is not encrypted.
 
-To sign the switcher out of a Jagex account, delete the `jagex` and `webview` folders.
+**Forget all profiles** deletes the saved profiles and also signs the switcher out of Jagex. To sign out and keep the profiles, close the app and delete the `jagex` and `webview` folders.
 
 Guided capture temporarily enables RuneLite's credential export. After a successful capture, the app disables it and deletes the live export. Cancelling capture also disables export. Normal **Play** disables capture unless you explicitly keep it enabled in advanced settings.
 

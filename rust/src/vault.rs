@@ -216,7 +216,7 @@ pub fn parse_jx(text: &str) -> Result<BTreeMap<String, String>> {
     }
     let missing: Vec<_> = REQUIRED_KEYS.iter().filter(|k| !env.contains_key(**k)).copied().collect();
     if !missing.is_empty() {
-        return Err(format!("Vault credentials missing {}. Re-import this profile.", missing.join(", ")));
+        return Err(format!("Vault credentials missing {}. Capture this character again.", missing.join(", ")));
     }
     Ok(env)
 }
@@ -331,7 +331,7 @@ pub fn resolve_profile_name(paths: &Paths, desired: &str) -> Result<String> {
 pub fn import(paths: &Paths, profile_name: &str) -> Result<String> {
     let _vault = lock();
     if !paths.live_creds.exists() {
-        return Err(format!("No live credentials at {}. Log in via Jagex Launcher -> RuneLite first.", paths.live_creds.display()));
+        return Err(format!("No live credentials at {}. Use Add account to capture a character.", paths.live_creds.display()));
     }
     let credentials = read_text(&paths.live_creds).map_err(|e| format!("Could not read {}: {e}", paths.live_creds.display()))?;
     let profiles = read_profiles(paths)?;

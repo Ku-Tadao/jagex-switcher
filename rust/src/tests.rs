@@ -49,7 +49,7 @@ fn self_check_passes() {
 #[test]
 fn parse_reports_missing_keys() {
     let err = vault::parse_jx("JX_DISPLAY_NAME=a\nJX_SESSION_ID=b").unwrap_err();
-    assert_eq!(err, "Vault credentials missing JX_CHARACTER_ID, JX_ACCESS_TOKEN, JX_REFRESH_TOKEN. Re-import this profile.");
+    assert_eq!(err, "Vault credentials missing JX_CHARACTER_ID, JX_ACCESS_TOKEN, JX_REFRESH_TOKEN. Capture this character again.");
     assert!(vault::parse_jx("JX_DISPLAY_NAME=a\r\nJX_SESSION_ID=b\r\nJX_CHARACTER_ID=c\r\nJX_ACCESS_TOKEN=d\r\nJX_REFRESH_TOKEN=e\r\n").is_ok());
 }
 
@@ -233,7 +233,7 @@ fn add_account_flow_and_play_errors() {
     assert_eq!(runelite::play(p, "Nope").unwrap_err(), "Unknown profile 'Nope'.");
     assert!(runelite::play(p, "OakEmber").unwrap_err().starts_with("RuneLite not found at "));
     fs::remove_file(p.cred_path("OakEmber")).unwrap();
-    assert_eq!(runelite::play(p, "OakEmber").unwrap_err(), "Vault credentials missing for 'OakEmber'. Re-import after logging in.");
+    assert_eq!(runelite::play(p, "OakEmber").unwrap_err(), "Vault credentials missing for 'OakEmber'. Capture this character again.");
     assert!(runelite::start_jagex_launcher(p).unwrap_err().starts_with("Jagex Launcher not found at "));
 }
 
