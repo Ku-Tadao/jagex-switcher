@@ -643,6 +643,10 @@ impl Launcher {
                             // Without this GPUI clicks the middle of the row, which hits another control when the row is scrolled away.
                             .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
+                                    // A screen reader still reaches the rows behind a dialog, and Manage acts on the selected profile.
+                                    if this.dialog.is_some() {
+                                        return;
+                                    }
                                     this.selected = Some(reader_name.clone());
                                     this.focus.focus(window, cx);
                                     cx.notify();
@@ -1608,7 +1612,7 @@ impl Launcher {
         }
     }
 
-    fn dialog_layer(&self, dialog: &Dialog, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn dialog_layer(&self, dialog: &Dialog, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (title, subtitle): (SharedString, SharedString) = match dialog {
             Dialog::Add => ("Add an account".into(), "Save a character once. Launch it from here every time after.".into()),
             Dialog::Capture => ("Waiting for your character".into(), "Keep this window open while the session is captured.".into()),
@@ -1624,7 +1628,7 @@ impl Launcher {
             .aria_label(title.clone())
             .aria_description(subtitle.clone())
             .w(px(460.))
-            .max_h(px(620.))
+            .max_h(px(620.).min(window.viewport_size().height - px(80.))) // 80: the scrim's own padding
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -1872,7 +1876,7 @@ impl Render for Launcher {
         let sidebar = self.sidebar(&matches, current, cx);
         let stage = self.stage(window, current, cx);
         TAB.set(true);
-        let dialog = self.dialog.clone().map(|d| self.dialog_layer(&d, cx));
+        let dialog = self.dialog.clone().map(|d| self.dialog_layer(&d, window, cx));
         div()
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| this.key_down(e, window, cx)))
@@ -1896,6 +1900,7 @@ impl Render for Launcher {
                             .px(px(16.))
                             .py(px(9.))
                             .max_w(px(560.))
+                            .min_w_0()
                             .shadow(vec![BoxShadow { color: argb(0x66000000), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
                             .child(LiveRegion::new("toast", text).text_size(px(12.)).line_height(px(18.)).text_color(white()))
                             .with_animation(("toast", self.toast_generation), Animation::new(Duration::from_millis(240)).with_easing(ease_out_cubic), |d, t| d.opacity(t).mt(px(-8. * (1. - t)))),
