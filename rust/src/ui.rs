@@ -6,6 +6,7 @@ use chrono::{DateTime, Local};
 use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarMode};
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::HashMap;
@@ -113,6 +114,13 @@ fn eyebrow(text: &'static str) -> Div {
 
 fn dot(size: f32, color: Rgba) -> Div {
     div().size(px(size)).rounded_full().bg(color)
+}
+
+/// A gold bar sliding across its parent, for work of unknown length.
+fn progress(id: &'static str, millis: u64) -> impl IntoElement {
+    // Every frame redraws the whole window, so cap them.
+    let slide = Animation::new(Duration::from_millis(millis)).repeat().with_max_fps(30.);
+    div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(c(GOLD)).with_animation(id, slide, |d, t| d.left(relative(-0.3 + 1.3 * t)))
 }
 
 fn primary(id: &'static str, height: f32) -> Stateful<Div> {
@@ -226,6 +234,11 @@ fn character(p: &ProfileInfo) -> &str {
     if p.display_name.trim().is_empty() { &p.name } else { &p.display_name }
 }
 
+type Handler = dyn Fn(&mut Launcher, &mut Window, &mut Context<Launcher>);
+
+/// The one confirmation that deletes nothing, so its button is not red.
+const SIGN_IN: &str = "I understand, sign in";
+
 #[derive(Clone)]
 enum Dialog {
     Add,
@@ -233,7 +246,7 @@ enum Dialog {
     Manage,
     Transfer,
     Settings,
-    Confirm { title: &'static str, message: SharedString, accept: &'static str, back: Option<Box<Dialog>>, action: Rc<dyn Fn(&mut Launcher, &mut Window, &mut Context<Launcher>)> },
+    Confirm { title: &'static str, message: SharedString, accept: &'static str, back: Option<Box<Dialog>>, action: Rc<Handler> },
     Error(SharedString),
 }
 
@@ -269,6 +282,9 @@ pub struct Launcher {
     paths: Paths,
     profiles: Vec<ProfileInfo>,
     selected: Option<String>,
+    list_scroll: ScrollHandle,
+    /// Row and name the list last scrolled to.
+    shown: Option<(usize, String)>,
     search: Entity<InputState>,
     image: Arc<Image>,
     capture_on: bool,
@@ -292,8 +308,8 @@ pub struct Launcher {
     pair_url: Entity<InputState>,
     pair_code: Entity<InputState>,
     receive_name: Entity<InputState>,
-    /// Result of the startup session check, by profile name. Missing: not checked yet.
-    sessions: HashMap<String, runelite::Session>,
+    /// Why the startup check found a session expired, by its `imported_at`: a new session never inherits it.
+    expired: HashMap<String, SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -325,23 +341,8 @@ impl Launcher {
                 }
             }));
         }
-        // Never leave capture on (or a share open) behind a closed window.
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |this, cx| {
-                // Keep credential writes and transfer startup alive until their result is handled.
-                if this.busy {
-                    this.status("Wait for the current operation to finish before closing.", cx);
-                    return false;
-                }
-                if this.capture.take().is_some() {
-                    let _ = runelite::set_capture_enabled(&this.paths, false);
-                }
-                this.share = None;
-                true
-            })
-            .unwrap_or(true)
-        });
+        window.on_window_should_close(cx, move |_, cx| weak.update(cx, |this, cx| this.may_close(cx)).unwrap_or(true));
         // ponytail: 1 s poll, because GPUI only reports ImmersiveColorSet and a high contrast toggle may not send it.
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -357,6 +358,8 @@ impl Launcher {
             paths,
             profiles: vec![],
             selected: None,
+            list_scroll: ScrollHandle::new(),
+            shown: None,
             search,
             image: Arc::new(Image::from_bytes(ImageFormat::Png, LANDSCAPE.to_vec())),
             capture_on: false,
@@ -380,13 +383,13 @@ impl Launcher {
             pair_url,
             pair_code,
             receive_name,
-            sessions: HashMap::new(),
+            expired: HashMap::new(),
             _subscriptions: subscriptions,
         };
         PALETTE.set(([0; 15], false)); // no palette yet, so the first apply always runs
         this.apply_theme(window, cx);
         this.focus.focus(window, cx);
-        this.reload(None, cx);
+        this.reload(cx);
         // Open on the most recently played profile so Enter resumes the last session.
         this.selected = this.profiles.iter().filter_map(|p| Some((parse_time(&p.last_played_at)?, &p.name))).max().map(|(_, n)| n.clone());
         if !cfg!(test) {
@@ -395,19 +398,39 @@ impl Launcher {
         this
     }
 
+    /// Every way of closing the window asks this first. A yes is final: Jagex sign-ins no longer renew after it.
+    fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
+        // Keep credential writes, transfer startup and a rotating sign-in token alive until their result is saved.
+        if self.busy || !jagex::stop_token_exchanges() {
+            self.status("Wait for the current operation to finish before closing.", cx);
+            return false;
+        }
+        // Never leave capture on (or a share open) behind a closed window.
+        if self.capture.take().is_some() {
+            let _ = runelite::set_capture_enabled(&self.paths, false);
+        }
+        self.share = None;
+        true
+    }
+
     /// Runs the session priority list for every profile in the background, so expired ones renew before Play
     /// and the rest show as expired. Never opens a Jagex window; Play does that if Jagex asks.
     fn check_sessions(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<String> = self.profiles.iter().filter(|p| p.status == CredentialStatus::Ready).map(|p| p.name.clone()).collect();
+        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
         let paths = self.paths.clone();
         cx.spawn(async move |this, cx| {
             for name in names {
+                // The profile may have changed or gone while the ones before it were checked.
+                let saved = this.update(cx, |this, _| this.profiles.iter().find(|p| p.name == name && p.status == CredentialStatus::Ready).map(|p| p.imported_at.clone()));
+                let Ok(Some(saved)) = saved else { continue };
                 let paths = paths.clone();
-                let key = name.clone();
                 let Ok(session) = cx.background_executor().spawn(async move { runelite::ensure_session(&paths, &name, false) }).await else { continue };
                 let _ = this.update(cx, |this, cx| {
-                    this.sessions.insert(key, session);
-                    this.reload(None, cx);
+                    match session {
+                        runelite::Session::Expired(reason) if !saved.is_empty() => _ = this.expired.insert(saved, reason.into()),
+                        runelite::Session::Renewed => this.reload(cx),
+                        _ => return,
+                    }
                     cx.notify();
                 });
             }
@@ -415,19 +438,12 @@ impl Launcher {
         .detach();
     }
 
-    fn session_expired(&self, name: &str) -> bool {
-        matches!(self.sessions.get(name), Some(runelite::Session::Expired(_)))
-    }
-
-    fn reload(&mut self, select: Option<String>, cx: &mut Context<Self>) {
+    fn reload(&mut self, cx: &mut Context<Self>) {
         match vault::get_profiles(&self.paths) {
             Ok(profiles) => self.profiles = profiles,
             Err(e) => self.status(e, cx),
         }
         self.capture_on = runelite::is_capture_enabled(&self.paths).unwrap_or(false);
-        if select.is_some() {
-            self.selected = select;
-        }
     }
 
     fn query(&self, cx: &App) -> String {
@@ -466,6 +482,14 @@ impl Launcher {
         self.current(&self.matches(cx)).map(|p| p.name.clone())
     }
 
+    /// Whether an operation is still running, saying so if it is.
+    fn blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            self.status("Wait for the current operation to finish.", cx);
+        }
+        self.busy
+    }
+
     /// Runs vault / RuneLite work off the UI thread with the busy bar showing.
     /// `done` applies a success and returns the status line; errors go to `fail`.
     fn run<T: Send + 'static>(
@@ -475,7 +499,7 @@ impl Launcher {
         op: impl FnOnce(&Paths) -> vault::Result<T> + Send + 'static,
         done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) -> String + 'static,
     ) {
-        if self.busy {
+        if self.blocked(cx) {
             return;
         }
         self.busy = true;
@@ -488,13 +512,13 @@ impl Launcher {
                 match result {
                     Ok(value) => {
                         let message = done(this, value, window, cx);
-                        this.reload(None, cx);
+                        this.reload(cx);
                         this.status(message, cx);
                     }
                     Err(e) => {
                         // A failed capture finish already turned capture off in `op`.
                         this.capture = None;
-                        this.reload(None, cx);
+                        this.reload(cx);
                         this.fail(e, window, cx);
                     }
                 }
@@ -507,9 +531,9 @@ impl Launcher {
         let matches = self.matches(cx);
         let Some(p) = self.current(&matches) else { return };
         if p.status != CredentialStatus::Ready {
-            return self.status("Re-import this profile before playing; its saved credentials are not ready.", cx);
+            return self.status("Capture this character again before playing; its saved credentials are not ready.", cx);
         }
-        let (name, keep) = (p.name.clone(), self.keep_capture);
+        let (name, saved, keep) = (p.name.clone(), p.imported_at.clone(), self.keep_capture);
         self.run(
             window,
             cx,
@@ -520,9 +544,9 @@ impl Launcher {
                 let note = runelite::play(paths, &name)?;
                 Ok((name, note))
             },
-            |this, (name, note), _, _| {
+            move |this, (name, note), _, _| {
                 let message = format!("Launched '{name}' in RuneLite{note}.");
-                this.sessions.insert(name.clone(), runelite::Session::Valid);
+                this.expired.remove(&saved);
                 this.selected = Some(name);
                 message
             },
@@ -582,6 +606,7 @@ impl Launcher {
                     .aria_label("Profiles")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.list_scroll)
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -593,9 +618,9 @@ impl Launcher {
                         // High contrast puts every line of the selected row in highlight text.
                         let tone = move |slot| c(if selected && high_contrast() { SELECTED_INK } else { slot });
                         let ready = p.status == CredentialStatus::Ready;
-                        let expired = ready && self.session_expired(&p.name);
+                        let expired = ready && self.expired.contains_key(&p.imported_at);
                         let tile = avatar(&p.name);
-                        let (name, menu_name) = (p.name.clone(), p.name.clone());
+                        let (name, menu_name, reader_name, weak) = (p.name.clone(), p.name.clone(), p.name.clone(), cx.weak_entity());
                         let subtitle = if !ready { p.status.label().to_string() } else if expired { "Session expired".into() } else if p.display_name.trim().is_empty() { "Ready to play".into() } else { p.display_name.clone() };
                         div()
                             .id(("profile", i))
@@ -611,8 +636,18 @@ impl Launcher {
                             .border_color(transparent_black())
                             .cursor_pointer()
                             .map(|d| if selected { d.bg(c(SELECTION)).border_color(c(SELECTION_LINE)) } else { d.hover(|d| d.bg(c(RAISED))) })
+                            // Without this GPUI clicks the middle of the row, which hits another control when the row is scrolled away.
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.selected = Some(reader_name.clone());
+                                    this.focus.focus(window, cx);
+                                    cx.notify();
+                                });
+                            })
                             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                                 this.selected = Some(name.clone());
+                                // A clicked row stays put, so a double click lands on it twice.
+                                this.shown = this.selected.clone().map(|name| (i, name));
                                 this.focus.focus(window, cx);
                                 if e.click_count() == 2 {
                                     this.play(window, cx);
@@ -624,6 +659,7 @@ impl Launcher {
                                     return;
                                 }
                                 this.selected = Some(menu_name.clone());
+                                this.shown = this.selected.clone().map(|name| (i, name));
                                 this.menu = Some(e.position);
                                 this.focus.focus(window, cx);
                                 cx.notify();
@@ -654,7 +690,7 @@ impl Launcher {
                                     .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(tone(INK)).child(p.name.clone()))
                                     .child(div().truncate().text_size(px(12.)).text_color(tone(if ready && !expired { QUIET } else { DANGER })).child(subtitle)),
                             )
-                            .children(parse_time(&p.last_played_at).map(|t| div().flex_none().text_size(px(11.)).text_color(tone(QUIET)).opacity(0.8).child(ago(t))))
+                            .children(parse_time(&p.last_played_at).map(|t| div().flex_none().text_size(px(11.)).text_color(tone(QUIET)).child(ago(t))))
                     })),
             )
             .child(
@@ -705,7 +741,8 @@ impl Launcher {
 
         let content = if let Some(p) = current {
             let ready = p.status == CredentialStatus::Ready;
-            let expired = ready && self.session_expired(&p.name);
+            let problem = self.expired.get(&p.imported_at).filter(|_| ready);
+            let expired = problem.is_some();
             let played = parse_time(&p.last_played_at).map_or("Not played yet".into(), ago);
             let saved = parse_time(&p.imported_at).map_or("Unknown".into(), |t| t.format("%d %b %Y").to_string());
             let detail = |label, value: String| div().flex().flex_col().gap(px(6.)).child(eyebrow(label)).child(div().max_w(px(220.)).truncate().text_size(px(13.)).text_color(white()).child(value));
@@ -725,10 +762,12 @@ impl Launcher {
                         })),
                 )
                 .child(div().w_full().mt(px(14.)).font_family(DISPLAY_FONT).text_size(px(32.)).font_weight(FontWeight::SEMIBOLD).text_color(white()).truncate().child(character(p).to_string()))
-                .child(div().flex().gap(px(32.)).mt(px(14.)).ml(px(2.)).child(detail("Profile", p.name.clone())).child(detail("Last played", played)).child(detail("Saved", saved)))
+                .child(div().flex().gap(px(32.)).mt(px(14.)).child(detail("Profile", p.name.clone())).child(detail("Last played", played)).child(detail("Saved", saved)))
+                .children(problem.map(|reason| div().mt(px(16.)).max_w(px(560.)).text_size(px(13.)).line_height(px(20.)).text_color(rgb(0xC9D0D6)).child(reason.clone())))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_3()
                         .mt(px(28.))
                         .child(if ready {
@@ -741,13 +780,21 @@ impl Launcher {
                                 .on_click(cx.listener(|this, _, window, cx| this.play(window, cx)))
                         } else {
                             // A profile that cannot launch offers the fix as its main action.
-                            primary("reimport", 56.).aria_label("Re-import session")
+                            primary("recapture", 56.).aria_label("Capture again")
                                 .min_w(px(256.))
                                 .text_size(px(16.))
                                 .child(icon('\u{E72C}', 15.))
-                                .child("Re-import session")
-                                .on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx)))
+                                .child("Capture again")
+                                .on_click(cx.listener(|this, _, window, cx| this.recapture(window, cx)))
                         })
+                        // Play can still renew an expired session, so capturing again stays second.
+                        .children(problem.map(|reason| {
+                            glass("recapture", 56.)
+                                .aria_label("Capture again")
+                                .aria_description(reason.clone())
+                                .child("Capture again")
+                                .on_click(cx.listener(|this, _, window, cx| this.recapture(window, cx)))
+                        }))
                         .child(glass("manage", 56.).aria_label("Manage").child(icon('\u{E70F}', 14.)).child("Manage").on_click(cx.listener(|this, _, window, cx| this.open_manage(window, cx)))),
                 )
                 .with_animation(
@@ -918,6 +965,10 @@ impl Launcher {
 
     /// Esc, the close button and a scrim click. Closing capture cancels it; closing a confirm goes back.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The captured login is being saved, so it is too late to cancel.
+        if matches!(self.dialog, Some(Dialog::Capture)) && self.blocked(cx) {
+            return;
+        }
         match self.dialog.take() {
             Some(Dialog::Capture) => self.cancel_capture(cx),
             Some(Dialog::Confirm { back: Some(back), .. }) => return self.open(*back, window, cx),
@@ -985,7 +1036,6 @@ impl Launcher {
                 cx,
                 move |paths| runelite::import(paths, &name),
                 |this, saved, window, cx| {
-                    this.sessions.remove(&saved);
                     set(&this.profile_name, "", window, cx);
                     this.dialog = None;
                     let message = format!("Saved '{saved}'. Ready to play.");
@@ -996,9 +1046,15 @@ impl Launcher {
         });
     }
 
-    fn reimport(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(name) = self.current_name(cx) {
-            self.import(name, window, cx);
+    /// Runs the guided capture under the current profile's name. Only a session that can still play is worth asking about.
+    fn recapture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let matches = self.matches(cx);
+        let Some(p) = self.current(&matches) else { return };
+        let name = p.name.clone();
+        if p.status == CredentialStatus::Ready {
+            self.confirm_overwrite(name, window, cx, Self::begin_capture);
+        } else {
+            self.begin_capture(name, window, cx);
         }
     }
 
@@ -1014,9 +1070,6 @@ impl Launcher {
             |this, names, _, _| {
                 this.dialog = None;
                 this.selected = names.first().cloned();
-                for name in &names {
-                    this.sessions.insert(name.clone(), runelite::Session::Valid);
-                }
                 if names.is_empty() { "Signed in, but this Jagex account has no characters yet.".into() } else { format!("Saved {}. Sessions renew automatically on Play.", names.join(", ")) }
             },
         );
@@ -1028,8 +1081,12 @@ impl Launcher {
     }
 
     fn begin_capture(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The captured login is saved through run(), which refuses while busy.
+        if self.blocked(cx) {
+            return;
+        }
         if runelite::is_runelite_running() {
-            return self.fail("Close RuneLite before adding an account so the new Jagex-launched client can be tracked.", window, cx);
+            return self.fail("Close RuneLite first. Capture tracks the new client that Jagex Launcher starts.", window, cx);
         }
         if runelite::is_official_client_running() {
             return self.fail("Close the official Old School client first. Capture needs RuneLite.", window, cx);
@@ -1099,7 +1156,7 @@ impl Launcher {
                 self.capture = None;
                 self.dialog = None;
                 let e = with_cleanup(&self.paths, e);
-                self.reload(None, cx);
+                self.reload(cx);
                 self.fail(e, window, cx);
                 false
             }
@@ -1113,7 +1170,7 @@ impl Launcher {
                 Ok(()) => "Capture cancelled and turned off.".to_string(),
                 Err(e) => format!("Capture cancelled, but it could not be turned off: {e}"),
             };
-            self.reload(None, cx);
+            self.reload(cx);
             self.status(message, cx);
         }
     }
@@ -1169,17 +1226,21 @@ impl Launcher {
     fn forget_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm(
             "Forget all profiles?",
-            "This deletes every saved profile and its credentials from your local vault. This cannot be undone.".into(),
+            "This deletes every saved profile, its credentials and any Jagex sign-in from this PC. This cannot be undone.".into(),
             "Forget all profiles",
             |this, window, cx| {
                 this.share = None;
-                this.run(window, cx, vault::forget_all, |this, (), window, cx| {
+                let op = |paths: &Paths| {
+                    vault::forget_all(paths)?;
+                    jagex::sign_out(paths)
+                };
+                this.run(window, cx, op, |this, (), window, cx| {
                     for input in [&this.profile_name, &this.rename_name, &this.pair_url, &this.pair_code, &this.receive_name] {
                         set(input, "", window, cx);
                     }
                     this.dialog = None;
                     this.selected = None;
-                    "All local profiles removed.".into()
+                    "All profiles and Jagex sign-ins removed.".into()
                 })
             },
             window,
@@ -1217,13 +1278,14 @@ impl Launcher {
         Theme::update(cx, |t| {
             let h = |slot: usize| Hsla::from(rgb(p[slot]));
             (t.colors.scrollbar, t.colors.scrollbar_thumb, t.colors.scrollbar_thumb_hover) = (transparent_black(), h(SELECTION_LINE), h(QUIET));
+            t.colors.ring = h(GOLD);
         });
         if contrast {
             // Inputs come from gpui-component's theme; point them at the system colours too.
             Theme::update(cx, |t| {
                 let h = |slot: usize| Hsla::from(rgb(p[slot]));
                 (t.colors.background, t.colors.foreground, t.colors.border, t.colors.input) = (h(CANVAS), h(INK), h(LINE), h(LINE));
-                (t.colors.muted_foreground, t.colors.caret, t.colors.ring, t.colors.selection) = (h(QUIET), h(INK), h(GOLD), h(SELECTION));
+                (t.colors.muted_foreground, t.colors.caret, t.colors.selection) = (h(QUIET), h(INK), h(SELECTION));
             });
         }
         cx.notify();
@@ -1329,6 +1391,8 @@ impl Launcher {
     }
 
     fn segmented(&self, id: &'static str, labels: &[&'static str], active: usize, cx: &mut Context<Self>, select: impl Fn(&mut Self, usize, &mut Window, &mut Context<Self>) + Copy + 'static) -> Div {
+        // The grey selection step is lost on the light track.
+        let (fill, edge) = if PALETTE.get().0 == LIGHT { (PANEL, QUIET) } else { (SELECTION, SELECTION_LINE) };
         div().flex().gap_1().p(px(4.)).rounded(px(12.)).bg(c(CANVAS)).children(labels.iter().enumerate().map(|(i, label)| {
             div()
                 .id((id, i))
@@ -1344,7 +1408,7 @@ impl Launcher {
                 .justify_center()
                 .text_size(px(13.))
                 .cursor_pointer()
-                .map(|d| if i == active { d.bg(c(SELECTION)).border_color(c(SELECTION_LINE)).text_color(c(SELECTED_INK)) } else { d.border_color(transparent_black()).text_color(c(QUIET)).hover(|d| d.bg(c(HOVER))) })
+                .map(|d| if i == active { d.bg(c(fill)).border_color(c(edge)).text_color(c(SELECTED_INK)) } else { d.border_color(transparent_black()).text_color(c(QUIET)).hover(|d| d.bg(c(HOVER))) })
                 .map(focusable)
                 .child(*label)
                 .on_click(cx.listener(move |this, _, window, cx| select(this, i, window, cx)))
@@ -1356,11 +1420,11 @@ impl Launcher {
         match dialog {
             Dialog::Add => body
                 .child(field("Profile name (optional)", &self.profile_name))
-                .child(primary("capture", 44.).aria_label("Open launcher & capture").text_size(px(14.)).child("Open launcher & capture").on_click(cx.listener(|this, _, window, cx| this.start_capture(window, cx))))
                 .child(note("Jagex Launcher opens. Sign in, choose RuneLite and start the character you want to save."))
+                .child(primary("capture", 44.).aria_label("Open launcher & capture").text_size(px(14.)).child("Open launcher & capture").on_click(cx.listener(|this, _, window, cx| this.start_capture(window, cx))))
                 .child(divider())
-                .child(note("Already signed in? Add Current imports the login RuneLite last wrote to this PC."))
-                .child(button("add-current", "Add Current").on_click(cx.listener(|this, _, window, cx| {
+                .child(note("Already signed in? This saves the login RuneLite last wrote to this PC."))
+                .child(button("import-current", "Import current login").on_click(cx.listener(|this, _, window, cx| {
                     let name = text(&this.profile_name, cx);
                     this.import(name, window, cx)
                 })))
@@ -1370,7 +1434,7 @@ impl Launcher {
                     this.confirm(
                         "Sign in with Jagex?",
                         "The other options only copy a session that Jagex Launcher already created. This one signs in to Jagex directly, the way unofficial launchers do, and keeps an encrypted sign-in token on this PC to renew sessions. Jagex does not officially support this, so it is a grey area. Use it at your own risk.".into(),
-                        "I understand, sign in",
+                        SIGN_IN,
                         |this, window, cx| this.jagex_sign_in(window, cx),
                         window,
                         cx,
@@ -1390,11 +1454,7 @@ impl Launcher {
                     };
                     div().flex().items_center().gap_3().child(mark).child(div().text_size(px(14.)).text_color(c(if i <= stage { INK } else { QUIET })).child(*step))
                 }))
-                .child(div().relative().h(px(4.)).rounded_full().overflow_hidden().bg(c(RAISED)).child(div().absolute().top_0().h_full().w(relative(0.3)).rounded_full().bg(c(GOLD)).with_animation(
-                    "capture-progress",
-                    Animation::new(Duration::from_millis(1400)).repeat(),
-                    |d, t| d.left(relative(-0.3 + 1.3 * t)),
-                )))
+                .child(div().relative().h(px(4.)).rounded_full().overflow_hidden().bg(c(RAISED)).child(progress("capture-progress", 1400)))
                 .child(div().text_size(px(13.)).text_color(c(GOLD)).child(self.capture.as_ref().map_or("", |c| c.text)))
                 .child(button("cancel-capture", "Cancel capture").flex_none().on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
             }
@@ -1402,10 +1462,10 @@ impl Launcher {
                 .child(field("Profile name", &self.rename_name))
                 .child(primary("save-name", 44.).aria_label("Save name").text_size(px(14.)).child("Save name").on_click(cx.listener(|this, _, window, cx| this.rename(window, cx))))
                 .child(divider())
-                .child(note("Re-import replaces this profile's saved session with the current RuneLite login."))
+                .child(note("Capture again opens Jagex Launcher and replaces this profile's saved session."))
                 .child(
                     row()
-                        .child(button("manage-reimport", "Re-import session").on_click(cx.listener(|this, _, window, cx| this.reimport(window, cx))))
+                        .child(button("manage-recapture", "Capture again").on_click(cx.listener(|this, _, window, cx| this.recapture(window, cx))))
                         .child(button("manage-vault", "Open vault folder").on_click(cx.listener(|this, _, window, cx| this.open_vault(window, cx)))),
                 )
                 .child(divider())
@@ -1452,13 +1512,7 @@ impl Launcher {
                         Some(name) => format!("Send '{name}' to another PC you control. The share closes after one import, five failed code attempts, or 15 minutes."),
                         None => "Select a saved profile first, or choose Receive to import one from another PC.".into(),
                     }))
-                    .child(
-                        primary("create-pair", 44.).aria_label("Create secure pair")
-                            .text_size(px(14.))
-                            .child("Create secure pair")
-                            .when(selected.is_none(), |d| d.opacity(0.4).cursor_default())
-                            .on_click(cx.listener(|this, _, window, cx| this.create_share(window, cx))),
-                    )
+                    .when(selected.is_some(), |d| d.child(primary("create-pair", 44.).aria_label("Create pair").text_size(px(14.)).child("Create pair").on_click(cx.listener(|this, _, window, cx| this.create_share(window, cx)))))
                 }
             }
             Dialog::Settings => {
@@ -1467,15 +1521,22 @@ impl Launcher {
                     .child(div().text_size(px(12.)).text_color(c(QUIET)).child("Appearance"))
                     .child(theme)
                     .child(divider())
-                    .child(note("Profiles live in a Windows-encrypted vault on this PC. Nothing is uploaded."))
-                    .child(button("settings-vault", "Open vault folder").flex_none().on_click(cx.listener(|this, _, window, cx| this.open_vault(window, cx))))
+                    .child(note("Profiles live in a Windows-encrypted vault on this PC. Nothing leaves it unless you use Transfer."))
+                    .child(
+                        row()
+                            .child(button("settings-vault", "Open vault folder").on_click(cx.listener(|this, _, window, cx| this.open_vault(window, cx))))
+                            .child(button("forget-all", "Forget all profiles").text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.forget_all(window, cx)))),
+                    )
                     .child(divider())
-                    .child(div().text_size(px(12.)).text_color(c(QUIET)).child("Shortcuts"))
-                    .child(div().flex().flex_wrap().gap_y(px(10.)).children(
-                        [("Enter", "Play"), ("\u{2191} \u{2193}", "Pick profile"), ("Ctrl F", "Search"), ("Ctrl N", "Add account"), ("F2", "Manage"), ("Del", "Remove"), ("F5", "Refresh")]
-                            .map(|(keys, what)| div().w(relative(0.33)).flex().items_center().gap(px(8.)).child(kbd(keys).text_size(px(11.))).child(div().text_size(px(12.)).text_color(c(INK)).child(what))),
-                    ))
-                    .child(divider())
+                    // The advanced controls take this place, so they open in view.
+                    .when(!self.advanced, |d| {
+                        d.child(div().text_size(px(12.)).text_color(c(QUIET)).child("Shortcuts"))
+                            .child(div().flex().flex_wrap().gap_y(px(10.)).children(
+                                [("Enter", "Play"), ("\u{2191} \u{2193}", "Pick profile"), ("Ctrl F", "Search"), ("Ctrl N", "Add account"), ("F2", "Manage"), ("Del", "Remove"), ("F5", "Refresh")]
+                                    .map(|(keys, what)| div().w(relative(0.33)).flex().items_center().gap(px(8.)).child(kbd(keys).text_size(px(11.))).child(div().text_size(px(12.)).text_color(c(INK)).child(what))),
+                            ))
+                            .child(divider())
+                    })
                     .child(
                         subtle("advanced").flex_none().aria_label(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).child(if self.advanced { "Hide advanced capture controls" } else { "Show advanced capture controls" }).on_click(cx.listener(|this, _, _, cx| {
                             this.advanced = !this.advanced;
@@ -1483,9 +1544,9 @@ impl Launcher {
                         })),
                     );
                 if !self.advanced {
-                    return body.child(div().text_center().text_size(px(11.)).text_color(c(QUIET)).opacity(0.7).child(concat!("Jagex Switcher ", env!("APP_VERSION"))));
+                    return body.child(div().text_center().text_size(px(11.)).text_color(c(QUIET)).child(concat!("Jagex Switcher ", env!("APP_VERSION"))));
                 }
-                let keep = self.keep_capture;
+                let (keep, on) = (self.keep_capture, self.capture_on);
                 body.child(note("Capture can write live session credentials to disk. Normal Play turns it off. Only keep it enabled while troubleshooting."))
                     .child(
                         div()
@@ -1521,26 +1582,23 @@ impl Launcher {
                     )
                     .child(
                         row()
-                            .child(button("prepare-login", "Prepare login").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::prepare_login(p).map(str::to_string)))))
-                            .child(button("capture-login", "Capture login").on_click(cx.listener(|this, _, window, cx| {
-                                this.tool(window, cx, |p| {
-                                    runelite::set_capture_enabled(p, true)?;
-                                    runelite::start_jagex_launcher(p)?;
-                                    Ok("Capture enabled; Jagex Launcher opened.".into())
-                                })
-                            }))),
+                            .child(button("toggle-capture", if on { "Turn capture off" } else { "Turn capture on" }).on_click(cx.listener(move |this, _, window, cx| {
+                                this.tool(window, cx, move |p| runelite::set_capture_enabled(p, !on).map(|()| format!("Capture is now {}.", if on { "off" } else { "on" })))
+                            })))
+                            .child(button("clear-login", "Clear RuneLite login").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::prepare_login(p).map(str::to_string))))),
                     )
-                    .child(
-                        row()
-                            .child(button("enable-capture", "Enable capture").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::set_capture_enabled(p, true).map(|()| "Capture enabled.".into())))))
-                            .child(button("disable-capture", "Disable capture").on_click(cx.listener(|this, _, window, cx| this.tool(window, cx, |p| runelite::set_capture_enabled(p, false).map(|()| "Capture disabled.".into()))))),
-                    )
-                    .child(button("forget-all", "Forget all profiles").flex_none().text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.forget_all(window, cx))))
+                    .child(button("capture-login", "Open launcher with capture on").flex_none().on_click(cx.listener(|this, _, window, cx| {
+                        this.tool(window, cx, |p| {
+                            runelite::set_capture_enabled(p, true)?;
+                            runelite::start_jagex_launcher(p)?;
+                            Ok("Capture is now on; Jagex Launcher opened.".into())
+                        })
+                    })))
             }
             Dialog::Confirm { accept, .. } => body.child(
                 row()
                     .child(button("confirm-cancel", "Cancel").on_click(cx.listener(|this, _, window, cx| this.close(window, cx))))
-                    .child(button("confirm-accept", *accept).bg(c(DANGER_FILL)).border_color(c(DANGER)).text_color(c(DANGER)).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx)))),
+                    .child(button("confirm-accept", *accept).when(*accept != SIGN_IN, |d| d.bg(c(DANGER_FILL)).border_color(c(DANGER)).text_color(c(DANGER))).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx)))),
             ),
             Dialog::Error(_) => body.child(button("error-ok", "OK").flex_none().on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))),
         }
@@ -1560,8 +1618,9 @@ impl Launcher {
             .id("card")
             .role(Role::Dialog)
             .aria_label(title.clone())
+            .aria_description(subtitle.clone())
             .w(px(460.))
-            .max_h(px(590.))
+            .max_h(px(620.))
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -1624,13 +1683,15 @@ impl Launcher {
                         .border_color(c(DANGER))
                         .text_color(c(DANGER))
                         .child(icon('\u{E783}', 14.).mt(px(2.)))
-                        .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).child(error)),
+                        .child(LiveRegion::new("dialog-error", error).assertive().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.))),
                 )
             })
             // The gutter keeps the scrollbar clear of the content without narrowing it.
             .child(div().flex_1().min_h_0().mr(px(-16.)).flex().flex_col().child(div().id("dialog-body").overflow_y_scrollbar().pr(px(16.)).child(self.body(dialog, cx))));
         div()
             .id("scrim")
+            // Without this a right click reaches the row behind and changes the profile under an open Manage dialog.
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -1671,7 +1732,7 @@ impl Launcher {
         let ctrl = e.keystroke.modifiers == Modifiers::control();
         match key {
             "f5" => {
-                self.reload(None, cx);
+                self.reload(cx);
                 self.status("Profiles refreshed.", cx);
             }
             "f" if ctrl => self.search.update(cx, |s, cx| {
@@ -1697,11 +1758,11 @@ impl Launcher {
     }
 
     fn context_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let items: [(char, &'static str, &'static str, fn(&mut Self, &mut Window, &mut Context<Self>)); 4] = [
-            ('\u{E768}', "Play in RuneLite", "Enter", Self::play),
-            ('\u{E70F}', "Rename / manage", "F2", Self::open_manage),
-            ('\u{E72C}', "Re-import session", "", Self::reimport),
-            ('\u{E74D}', "Remove", "Del", Self::remove),
+        let items: [(char, &'static str, &'static str, &'static Handler); 4] = [
+            ('\u{E768}', "Play in RuneLite", "Enter", &Self::play),
+            ('\u{E70F}', "Rename / manage", "F2", &Self::open_manage),
+            ('\u{E72C}', "Capture again", "", &Self::recapture),
+            ('\u{E74D}', "Remove", "Del", &Self::remove),
         ];
         div()
             .id("menu")
@@ -1752,9 +1813,17 @@ impl Launcher {
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.matches(cx);
+        let shown = self.current(&matches).and_then(|c| matches.iter().position(|p| p.name == c.name).map(|i| (i, c.name.clone())));
+        // Follow the selection when it moves, never while the user scrolls.
+        if self.shown != shown {
+            if let Some((i, _)) = &shown {
+                self.list_scroll.scroll_to_item(*i);
+            }
+            self.shown = shown;
+        }
+        let matches = self.matches(cx);
         let current = self.current(&matches);
-        let dialog_open = self.dialog.is_some();
-        TAB.set(!dialog_open);
+        TAB.set(self.dialog.is_none());
         let sidebar = self.sidebar(&matches, current, cx);
         let stage = self.stage(window, current, cx);
         TAB.set(true);
@@ -1770,9 +1839,12 @@ impl Render for Launcher {
             .text_size(px(14.))
             .child(sidebar)
             .child(stage)
+            .when_some(self.menu, |d, position| d.child(deferred(anchored().position(position).child(self.context_menu(cx).with_animation("menu-in", Animation::new(Duration::from_millis(120)).with_easing(ease_out_cubic), |d, t| d.opacity(t))))))
+            .children(dialog)
+            // After the dialog: its actions report here too.
             .when_some(self.toast.clone(), |d, text| {
                 d.child(
-                    div().absolute().map(|d| if dialog_open { d.bottom(px(20.)) } else { d.top(px(14.)) }).left(px(SIDEBAR + 24.)).right(px(160.)).flex().justify_center().child(
+                    div().absolute().top(px(14.)).left(px(SIDEBAR + 24.)).right(px(160.)).flex().justify_center().child(
                         div()
                             .rounded(px(10.))
                             .bg(rgb(0x1E1E20))
@@ -1780,24 +1852,12 @@ impl Render for Launcher {
                             .py(px(9.))
                             .max_w(px(560.))
                             .shadow(vec![BoxShadow { color: argb(0x66000000), offset: point(px(0.), px(8.)), blur_radius: px(28.), spread_radius: px(0.), inset: false }])
-                            .child(div().truncate().text_size(px(12.)).text_color(white()).child(text))
-                            .with_animation(("toast", self.toast_generation), Animation::new(Duration::from_millis(240)).with_easing(ease_out_cubic), move |d, t| d.opacity(t).mt(px(if dialog_open { 8. } else { -8. } * (1. - t)))),
+                            .child(LiveRegion::new("toast", text).text_size(px(12.)).line_height(px(18.)).text_color(white()))
+                            .with_animation(("toast", self.toast_generation), Animation::new(Duration::from_millis(240)).with_easing(ease_out_cubic), |d, t| d.opacity(t).mt(px(-8. * (1. - t)))),
                     ),
                 )
             })
-            .when(self.busy, |d| {
-                d.child(
-                    div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(
-                        div().absolute().top_0().h_full().w(relative(0.3)).bg(c(GOLD)).with_animation(
-                            "busy",
-                            Animation::new(Duration::from_millis(1200)).repeat(),
-                            |d, t| d.left(relative(-0.3 + 1.3 * t)),
-                        ),
-                    ),
-                )
-            })
-            .when_some(self.menu, |d, position| d.child(deferred(anchored().position(position).child(self.context_menu(cx).with_animation("menu-in", Animation::new(Duration::from_millis(120)).with_easing(ease_out_cubic), |d, t| d.opacity(t))))))
-            .children(dialog)
+            .when(self.busy, |d| d.child(div().absolute().top_0().left_0().right_0().h(px(2.)).overflow_hidden().child(progress("busy", 1200))))
             .child(div().absolute().top_0().left_0().right_0().child(TitleBar::new().bg(transparent_black()).border_0()))
     }
 }
@@ -1857,7 +1917,34 @@ mod flow_tests {
         w.update(|l, window, cx| l.focus.focus(window, cx));
         w.simulate_keystrokes("down");
         w.read(|l, cx| assert_eq!(l.current_name(cx).as_deref(), Some("Skiller")));
+        w.read(|l, _| assert_eq!(l.shown, Some((1, "Skiller".into())))); // scrolled into view
         w.simulate_keystrokes("up");
+
+        // A right click opens the row's menu, but not through a dialog.
+        let row = point(px(150.), px(180.));
+        w.simulate_mouse_down(row, MouseButton::Right);
+        w.read(|l, _| assert!(l.menu.is_some()));
+        w.simulate_keystrokes("escape f2");
+        w.simulate_mouse_down(row, MouseButton::Right);
+        w.read(|l, _| assert!(l.menu.is_none() && matches!(l.dialog, Some(Dialog::Manage))));
+        w.simulate_keystrokes("escape");
+
+        // Esc cannot drop a capture that is being saved.
+        w.update(|l, window, cx| {
+            l.capture = Some(Capture { name: String::new(), stage: 3, text: "", stable: 1 });
+            l.open(Dialog::Capture, window, cx);
+            l.busy = true;
+        });
+        w.simulate_keystrokes("escape");
+        w.read(|l, _| assert!(l.capture.is_some() && matches!(l.dialog, Some(Dialog::Capture)) && l.toast.as_deref() == Some("Wait for the current operation to finish.")));
+        w.update(|l, _, _| l.busy = false);
+        w.simulate_keystrokes("escape");
+        w.read(|l, _| assert!(l.capture.is_none() && l.dialog.is_none()));
+
+        // Capturing again asks before it replaces a working session.
+        w.update(|l, window, cx| l.recapture(window, cx));
+        w.read(|l, _| assert!(matches!(l.dialog, Some(Dialog::Confirm { .. }))));
+        w.simulate_keystrokes("escape");
 
         // Tab stays inside a dialog, and Enter on the focused Close button does not confirm.
         w.simulate_keystrokes("delete");
@@ -1877,5 +1964,11 @@ mod flow_tests {
         w.simulate_keystrokes("enter");
         assert_eq!(names(&w), ["Skiller"]);
         assert_eq!(vault::get_profiles(&sb.paths).unwrap().len(), 1);
+
+        // With nothing left to replace it goes straight on. The sandbox has no launcher, so it ends in an error.
+        std::fs::remove_file(sb.paths.creds_dir().join("Skiller.properties")).unwrap();
+        w.simulate_keystrokes("f5");
+        w.update(|l, window, cx| l.recapture(window, cx));
+        w.read(|l, _| assert!(l.capture.is_none() && matches!(l.dialog, Some(Dialog::Error(_)))));
     }
 }

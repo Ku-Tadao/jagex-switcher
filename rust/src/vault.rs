@@ -74,7 +74,7 @@ impl CredentialStatus {
         match self {
             Self::Ready => "Ready",
             Self::Missing => "Missing credentials",
-            Self::NeedsReimport => "Needs re-import",
+            Self::NeedsReimport => "Unreadable credentials",
         }
     }
 }

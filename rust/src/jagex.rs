@@ -212,7 +212,6 @@ fn exchange(paths: &Paths, form: &[(&str, &str)]) -> std::result::Result<(Launch
 
 /// Blocks every later token exchange. False while one is in flight: ending the process then would lose the new token.
 /// Permanent for this process, so call it only when the app is about to close.
-#[expect(dead_code, reason = "the UI does not call this yet")]
 pub fn stop_token_exchanges() -> bool {
     match EXCHANGE.try_lock() {
         Err(TryLockError::WouldBlock) => false,
@@ -474,7 +473,6 @@ pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result
 }
 
 /// Deletes every stored Jagex sign-in and the sign-in window's cookies. Saved profiles stay.
-#[cfg_attr(not(test), expect(dead_code, reason = "the UI does not call this yet"))]
 pub fn sign_out(paths: &Paths) -> Result<()> {
     let _no_renewal = RENEWING.lock().unwrap_or_else(PoisonError::into_inner);
     let remove = |dir: &std::path::Path| std::fs::remove_dir_all(dir).or_else(|e| if dir.exists() { Err(e) } else { Ok(()) });
