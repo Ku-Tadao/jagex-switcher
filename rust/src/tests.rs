@@ -138,6 +138,47 @@ fn rename_remove_forget() {
 }
 
 #[test]
+fn failed_rename_keeps_the_old_profile() {
+    let sb = Sandbox::new("rename-fail");
+    let p = &sb.paths;
+    sb.login(CREDS);
+    vault::import(p, "Main").unwrap();
+    // A folder in the temp file's place makes saving profiles.json fail.
+    let blocker = p.vault_root.join("profiles.json.tmp");
+    for new in ["Iron", "MAIN"] {
+        fs::create_dir(&blocker).unwrap();
+        assert!(vault::rename(p, "Main", new).unwrap_err().starts_with("Could not write "));
+        let list = vault::get_profiles(p).unwrap();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].status), (1, "Main", CredentialStatus::Ready));
+        assert!(new == "MAIN" || !p.cred_path(new).exists());
+
+        fs::remove_dir(&blocker).unwrap();
+        vault::rename(p, "Main", new).unwrap();
+        let list = vault::get_profiles(p).unwrap();
+        assert_eq!((list.len(), list[0].name.as_str(), list[0].status), (1, new, CredentialStatus::Ready));
+        vault::rename(p, new, "Main").unwrap();
+    }
+}
+
+#[test]
+fn concurrent_changes_keep_the_vault_whole() {
+    let sb = Sandbox::new("race");
+    let p = &sb.paths;
+    sb.login(CREDS);
+    vault::import(p, "Kept").unwrap();
+    for i in 0..20 {
+        vault::import(p, &format!("Old{i}")).unwrap();
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| (0..20).for_each(|i| assert_eq!(vault::import(p, &format!("New{i}")).unwrap(), format!("New{i}"))));
+        s.spawn(|| (0..20).for_each(|i| vault::remove(p, &format!("Old{i}")).unwrap()));
+    });
+    let list = vault::get_profiles(p).unwrap();
+    assert_eq!(list.len(), 21);
+    assert!(list.iter().all(|i| !i.name.starts_with("Old") && i.status == CredentialStatus::Ready));
+}
+
+#[test]
 fn reads_csharp_style_profiles_json() {
     let sb = Sandbox::new("csjson");
     let p = &sb.paths;

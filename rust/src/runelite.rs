@@ -135,11 +135,14 @@ pub fn play(paths: &Paths, name: &str) -> Result<String> {
         .envs(&env)
         .spawn()
         .map_err(|e| format!("Could not start RuneLite: {e}"))?;
-    let mut profiles = vault::read_profiles(paths)?;
-    if let Some(meta) = profiles.get_mut(name) {
+    // The game is running by now, so a failure here must not read as a failed launch.
+    let _vault = vault::lock();
+    if let Ok(mut profiles) = vault::read_profiles(paths)
+        && let Some(meta) = profiles.get_mut(name)
+    {
         meta.last_played_at = Some(vault::now_iso());
+        let _ = vault::save_profiles(paths, &profiles);
     }
-    vault::save_profiles(paths, &profiles)?;
     Ok(note.into())
 }
 

@@ -408,6 +408,7 @@ pub fn renew_character(paths: &Paths, character: &str, interactive: bool) -> Res
 /// Writes the session into every profile of each character on the account, however the profile was added.
 /// `create` adds a profile for a character that has none.
 pub fn save_characters(paths: &Paths, signed: &SignedIn, create: bool) -> Result<Vec<String>> {
+    let _vault = vault::lock();
     let existing: Vec<(String, String)> = vault::read_profiles(paths)?
         .sorted()
         .into_iter()

@@ -335,6 +335,7 @@ pub fn receive(paths: &Paths, tunnel_url: &str, code: &str, profile_name: &str) 
     } else {
         &package.profile_name
     };
+    let _vault = vault::lock();
     let name = vault::resolve_profile_name(paths, desired)?;
     vault::save_profile_credentials(paths, &name, &package.credentials)?;
     Ok(name)
