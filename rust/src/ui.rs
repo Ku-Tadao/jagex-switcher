@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-static LANDSCAPE: &[u8] = include_bytes!("../assets/landscape.png");
+static LANDSCAPE: &[u8] = include_bytes!("../assets/landscape.jpg");
 /// The app icon at twice its size in the sidebar, so it stays sharp on scaled displays.
 static MARK: &[u8] = include_bytes!("../assets/mark.png");
 const LANDSCAPE_SIZE: (f32, f32) = (1536., 1024.);
@@ -364,7 +364,7 @@ impl Launcher {
             list_scroll: ScrollHandle::new(),
             shown: None,
             search,
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, LANDSCAPE.to_vec())),
+            image: Arc::new(Image::from_bytes(ImageFormat::Jpeg, LANDSCAPE.to_vec())),
             mark: Arc::new(Image::from_bytes(ImageFormat::Png, MARK.to_vec())),
             capture_on: false,
             busy: false,
